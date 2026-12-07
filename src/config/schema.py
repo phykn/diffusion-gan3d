@@ -73,13 +73,13 @@ class Generator(Settings):
 
 
 class Critic(Settings):
-    channels: tuple[PositiveInt, ...] = (32, 64, 128, 256)
+    channels: tuple[PositiveInt, ...] = Field((32, 64, 128, 256), min_length=2)
     plane_groups: tuple[tuple[Plane, ...], ...] = (("xy", "xz", "yz"),)
     pyramid_min_size: int = Field(16, ge=2)
 
 
 class SRCritic(Critic):
-    channels: tuple[PositiveInt, ...] = (32, 64, 128)
+    channels: tuple[PositiveInt, ...] = Field((32, 64, 128), min_length=2)
 
 
 class DiffusionSchedule(Settings):

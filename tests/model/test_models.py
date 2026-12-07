@@ -268,11 +268,6 @@ def test_critic_scores_pairs_at_every_pyramid_level():
     assert float(current.grad.abs().sum()) > 0
 
 
-def test_critic_requires_two_feature_levels():
-    with pytest.raises(ValueError, match="two levels"):
-        _critic(channels=(4,))
-
-
 def test_height_critic_scores_xy_sections_without_a_height_field():
     critic = _critic(height_channels=1)
     x = torch.randn(1, 3, 8, 8)

@@ -96,7 +96,7 @@ def evaluate(args):
         "baselines": {},
     }
     for name, upsample in (("nearest", upsample_nearest), ("linear", upsample_linear)):
-        volumes = [upsample(p, scale) for p in probs[:hr_samples]]
+        volumes = [upsample(p, api.scale_factor) for p in probs[:hr_samples]]
         results["baselines"][name] = summary(
             volumes, real, phases, full=name == "nearest"
         )

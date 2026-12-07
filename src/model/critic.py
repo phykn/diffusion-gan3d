@@ -41,8 +41,6 @@ class PairCritic2D(nn.Module):
     ):
         super().__init__()
         widths = tuple(channels)
-        if len(widths) < 2:
-            raise ValueError("channels must contain at least two levels.")
 
         self.gradient_checkpointing = gradient_checkpointing
         self.pyramid_min_size = pyramid_min_size

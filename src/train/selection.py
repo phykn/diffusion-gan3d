@@ -25,11 +25,21 @@ def build_reference(samplers):
     generator = make_generator(0)
     reference = {}
     for axis, sampler in sorted(samplers.items()):
-        crops = sampler.sample(REFERENCE_CROPS, generator)
+        folders = len(sampler.folder_images)
+        if folders == 1:
+            parts = [sampler.sample(REFERENCE_CROPS, generator)]
+        else:
+            # Split the crops over every folder, so no folder goes unscored.
+            counts = [len(c) for c in np.array_split(range(REFERENCE_CROPS), folders)]
+            parts = [
+                sampler.sample(count, generator, folder)
+                for folder, count in enumerate(counts)
+                if count
+            ]
         reference[axis] = {
-            "images": crops.images.cpu(),
-            "height_origins": crops.height_origins,
-            "height_extents": crops.height_extents,
+            "images": torch.cat([crops.images for crops in parts]).cpu(),
+            "height_origins": torch.cat([crops.height_origins for crops in parts]),
+            "height_extents": torch.cat([crops.height_extents for crops in parts]),
         }
     return reference
 

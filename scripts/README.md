@@ -235,6 +235,7 @@ name keep separate volumes. `--reuse` recomputes the metrics from that cache.
 `evaluate_anode.py` takes the SR run.
 `--smoke` evaluates a few volumes for tests, and a smoke cache is never reused by a full
 evaluation. `make_figures.py --results DIR --out DIR` draws the figures from one folder
-holding all three results. `paper/assets/` holds the results the paper cites.
+holding all three results. `paper/assets/` holds the results the paper cites, made at the
+commit the paper pins; the scripts here read only v3 runs.
 
 [Back to README](../README.md)

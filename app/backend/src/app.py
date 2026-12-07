@@ -81,10 +81,17 @@ def create_app(
 def describe_model(inference, config):
     limit = 1
     low, high = 2, config.max_blocks
+    # Side images of unequal heights leave no default extent; a single z block
+    # fits in one crop, and the limit along x does not depend on the extent.
+    extent = inference.height_extent
+    if inference.height_enabled and extent is None:
+        extent = inference.crop_size
     while low <= high:
         count = (low + high) // 2
         # Along x: a z run of blocks could leave the source height.
-        shape = inference.estimate_memory(blocks=(1, 1, count)).shape
+        shape = inference.estimate_memory(
+            blocks=(1, 1, count), height_extent=extent
+        ).shape
         if max(shape) <= config.max_size:
             limit = count
             low = count + 1

@@ -144,7 +144,8 @@ def check_non_negative(value, name):
 
 
 def choose_sr_margin(scale):
-    # Eight voxels, rounded up to whole LR cells.
+    # The smallest multiple of both 8 voxels and the scale, so the margin is
+    # whole LR cells.
     return math.lcm(8, scale)
 
 

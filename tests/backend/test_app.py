@@ -97,6 +97,28 @@ def test_health_reports_the_height_range(tiny_anode_sr_run):
     assert info["height_enabled"] is True and info["height_extent"] == 64
 
 
+def without_height_extent(api):
+    """As if the side images had unequal heights."""
+    data = api.config.data.model_copy(update={"height_extent": None})
+    api.config = api.config.model_copy(update={"data": data})
+
+
+def test_health_without_a_default_height_extent(tiny_anode_sr_run):
+    reference = TestClient(
+        create_app(inference=tiny_pipeline(tiny_anode_sr_run), config=CONFIG)
+    ).get("/api/health")
+    pipeline = tiny_pipeline(tiny_anode_sr_run)
+    without_height_extent(pipeline.lr)
+    without_height_extent(pipeline.sr)
+    response = TestClient(create_app(inference=pipeline, config=CONFIG)).get(
+        "/api/health"
+    )
+    assert response.status_code == 200
+    info = response.json()
+    assert info["height_extent"] is None
+    assert info["max_axis_blocks"] == reference.json()["max_axis_blocks"]
+
+
 def test_frontend_is_served_by_the_api_process(client):
     page = client.get("/")
     assert page.status_code == 200

@@ -34,6 +34,11 @@ def test_defaults_and_round_trip():
         ({"augmentation": {"probability": 1.5}}, "augmentation.probability"),
         ({"optim": {"ema_decay": 1.0}}, "optim.ema_decay"),
         ({"loss": {"mirror_balance": {"wieght": 1.0}}}, "loss.mirror_balance.wieght"),
+        ({"model": {"critic": {"channels": [32]}}}, "model.critic.channels"),
+        (
+            {"model": {"diffusion": {"beta_min": 5.0, "beta_max": 5.0}}},
+            "model.diffusion.beta_min",
+        ),
     ],
 )
 def test_errors_name_the_key(change, message):

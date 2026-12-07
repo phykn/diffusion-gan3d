@@ -12,6 +12,7 @@ def build_config(values):
         raise ValueError(f"stage must be one of {', '.join(STAGES)}.")
     config = parse(CONFIG_TYPES[stage], values)
     _validate_model(config)
+    _validate_diffusion(config)
     _validate_plane_groups(config)
     _validate_conditioning(config)
     return config
@@ -58,6 +59,12 @@ def _validate_model(config):
         raise ValueError(
             "the patch size must be divisible by the generator's downsampling."
         )
+
+
+def _validate_diffusion(config):
+    schedule = config.model.diffusion
+    if not schedule.beta_min < schedule.beta_max:
+        raise ValueError("model.diffusion.beta_min must be below beta_max.")
 
 
 def _validate_plane_groups(config):

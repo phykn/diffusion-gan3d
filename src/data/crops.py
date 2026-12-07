@@ -28,8 +28,10 @@ class CropSampler:
                         f"({image.shape[0]}x{image.shape[1]})."
                     )
 
-    def sample(self, count, generator):
-        images = self.folder_images[self._draw(len(self.folder_images), generator)]
+    def sample(self, count, generator, folder=None):
+        if folder is None:
+            folder = self._draw(len(self.folder_images), generator)
+        images = self.folder_images[folder]
         picks = torch.randint(len(images), (count,), generator=generator).tolist()
         size = self.crop_size
         crops, top_rows, image_heights = [], [], []

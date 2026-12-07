@@ -5,7 +5,6 @@ import torch.nn.functional as F
 from tqdm import trange
 
 from src.axes import PLANES
-from src.config.io import load_generation_settings
 from src.data.augment import augment_volumes, build_volume_transforms
 from src.data.crops import CropSampler
 from src.data.phases import encode_phases
@@ -137,7 +136,7 @@ class SRTrainer(Trainer):
                 (patch,) * 3,
                 patch,
                 model.downsample_factor,
-                load_generation_settings().overlap,
+                0,
             )
             estimate = estimate_memory(
                 plan,

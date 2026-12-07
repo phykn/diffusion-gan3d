@@ -7,9 +7,6 @@ from src.device import assert_all
 class Diffusion(nn.Module):
     def __init__(self, timesteps, beta_min, beta_max):
         super().__init__()
-        if not beta_min < beta_max:
-            raise ValueError("beta_min must be below beta_max.")
-
         time = torch.linspace(0.0, 1.0, timesteps + 1, dtype=torch.float64)
         log_alpha_bars = -0.5 * (beta_max - beta_min) * time.square() - beta_min * time
         alpha_bars = log_alpha_bars.exp()

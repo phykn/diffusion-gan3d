@@ -86,7 +86,8 @@ def parse_args(argv=None):
     if args.lr_only and args.run_dir is None:
         parser.error("--lr-only needs --run-dir NAME; SR then continues from NAME-lr.")
     if args.run_dir is not None:
-        args.run_dir = args.run_dir.expanduser()
+        # Absolute, so the recorded source.lr_run is right from any directory.
+        args.run_dir = args.run_dir.expanduser().resolve()
     return args
 
 
