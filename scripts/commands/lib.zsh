@@ -75,7 +75,7 @@ launch_training() {
   else
     run=$(new_run "$name")
     if [[ $name == anode && ! -d data/generated/anode/volumes ]]; then
-      step "Generate simulated anode data" $PY scripts/simul/run.py --config config/simul/anode.yaml
+      step "Generate simulated anode data" $PY scripts/simul/run.py --config scripts/simul/anode.yaml
     fi
     step "Check training crops" $PY scripts/check/01_dataset.py --sample "$sample" --no-view
     local title="Train $run-lr"

@@ -73,7 +73,7 @@ def tiny_anode(tmp_path_factory):
     from src.config.io import load_yaml
 
     root = tmp_path_factory.mktemp("anode")
-    config = load_yaml(ROOT / "config" / "simul" / "anode.yaml")
+    config = load_yaml(ROOT / "scripts" / "simul" / "anode.yaml")
     config["output"] |= {"count": 2, "data_dir": str(root / "data")}
     config["geometry"]["size"] = 64
     generate(config)

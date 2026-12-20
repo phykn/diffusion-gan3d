@@ -24,7 +24,7 @@ python scripts/check/03_anchor.py --run my-run --anchor data/example/sample.png 
   grid. With more than one block, `02` writes `seams.json`: the phase-transition change
   across each inner seam against ordinary neighboring sections.
 - `02 --fractions F...` (one per phase, sum 1) or `02 --profile FILE` (a YAML profile,
-  or `config/simul/anode.yaml` for that simulation's depth targets) guides the
+  or `scripts/simul/anode.yaml` for that simulation's depth targets) guides the
   volume toward target phase fractions; the script prints the realized ones.
 - `03` anchors `--count` evenly spread sections of a generated reference (default 3), or,
   with `--anchor PNG`, the center crop of a real label image on the `--side start|end`
@@ -189,17 +189,17 @@ slices by pointing `images` at `<data_dir>/slices/0`, `1`, and `2`, as
 - Default `kind: particles` ([geometry.py](simul/src/geometry.py)): elongated phase 2
   and spherical phase 1 particles. y and x wrap periodically, and z does too unless
   `radius_gradient` varies with height.
-- `kind: anode` ([anode.py](simul/src/anode.py), [anode.yaml](../config/simul/anode.yaml)):
+- `kind: anode` ([anode.py](simul/src/anode.py), [anode.yaml](simul/anode.yaml)):
   tilted graphite flakes (1) and silicon spheres (2) in pores (0). A `*_vf` list sets
   fractions at evenly spaced heights, enforced per slice. Each phase packs largest
   particles first, so particles keep their drawn sizes. Order bias alone cannot
   concentrate silicon once graphite fills the pores.
 
 ```bash
-python scripts/simul/run.py --config config/simul/anode.yaml
+python scripts/simul/run.py --config scripts/simul/anode.yaml
 python scripts/check/01_dataset.py --sample anode
 python train.py anode --run-dir "run/anode"
-python scripts/check/02_generate.py --run anode --profile config/simul/anode.yaml
+python scripts/check/02_generate.py --run anode --profile scripts/simul/anode.yaml
 python scripts/check/04_hr.py --run anode
 ```
 

@@ -9,7 +9,7 @@ from scripts.simul.src.export import generate
 from src.config.io import load_yaml
 from src.console import field, path_field, section
 
-DEFAULT_CONFIG = PROJECT_ROOT / "config" / "simul" / "particles.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().with_name("particles.yaml")
 
 
 def main(argv=None):
@@ -18,7 +18,7 @@ def main(argv=None):
         "--config",
         type=Path,
         default=DEFAULT_CONFIG,
-        help="Simulation YAML (default: config/simul/particles.yaml).",
+        help="Simulation YAML (default: scripts/simul/particles.yaml).",
     )
     report_simulation(load_yaml(parser.parse_args(argv).config))
 
