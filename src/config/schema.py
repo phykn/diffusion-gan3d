@@ -128,7 +128,7 @@ class Optim(Settings):
 
 
 class Train(Settings):
-    total_steps: PositiveInt = 10000
+    total_steps: PositiveInt = 20000
     # R3GAN burn-in: cosine schedules over the first steps (src/train/burn_in.py).
     burn_in_steps: NonNegativeInt = 5000
     real_batch_size: PositiveInt = 8
@@ -143,7 +143,7 @@ class Train(Settings):
 
 
 class SRTrain(Train):
-    total_steps: PositiveInt = 5000
+    total_steps: PositiveInt = 10000
     burn_in_steps: NonNegativeInt = 2500
     slice_pairs_per_plane: PositiveInt = 8
 

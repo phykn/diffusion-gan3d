@@ -20,7 +20,7 @@ def _values(**data):
 def test_defaults_and_round_trip():
     config = build_config(_values())
     assert isinstance(config, LRConfig)
-    assert config.train.total_steps == 10000
+    assert config.train.total_steps == 20000
     assert build_config(to_dict(config)) == config
 
 

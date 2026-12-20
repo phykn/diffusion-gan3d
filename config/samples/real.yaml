@@ -23,7 +23,7 @@ lr:
     lr: 0.0002
     ema_decay: 0.999
   train:
-    total_steps: 10000
+    total_steps: 20000
     burn_in_steps: 5000
     real_batch_size: 8
     volume_batch_size: 1
@@ -52,7 +52,7 @@ sr:
     lr: 0.0002
     ema_decay: 0.999
   train:
-    total_steps: 5000
+    total_steps: 10000
     burn_in_steps: 2500
     real_batch_size: 8
     volume_batch_size: 1
