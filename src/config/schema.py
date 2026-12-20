@@ -29,11 +29,6 @@ class GenerationSettings(Settings):
     overlap: NonNegativeInt
 
 
-class Tune(Settings):
-    lr: dict | None = None
-    sr: dict | None = None
-
-
 class Sample(Settings):
     """A config/samples/*.yaml file."""
 
@@ -41,7 +36,9 @@ class Sample(Settings):
     sr_size: PositiveInt
     lr_size: PositiveInt
     num_phases: int | None = Field(None, ge=1, le=256)
-    tune: Tune | None = None
+    # Training settings per stage, over the code defaults below.
+    lr: dict | None = None
+    sr: dict | None = None
 
 
 class Data(Settings):

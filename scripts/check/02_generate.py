@@ -14,7 +14,7 @@ from scripts.check.common import (
     positive_int,
     prepare_check,
     save_results,
-    show,
+    show_volumes,
     write_json,
 )
 from scripts.simul.src.anode import depth_profile
@@ -105,7 +105,7 @@ def check_generation(args):
         }
         path_field("Seams", write_json(args.out / "seams.json", report))
     field("Elapsed", f"{elapsed:.1f} s")
-    show(volume, args, api.num_phases, "EMA model")
+    show_volumes(args, generated=volume)
 
 
 def load_profile(path):

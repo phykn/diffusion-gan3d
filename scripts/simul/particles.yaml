@@ -1,14 +1,13 @@
 output:
   data_dir: data/simul/particles
   count: 4
+  seed: 0
 
 geometry:
+  kind: particles
   size: 256
-  radius_gradient: [1.0, 1.0]
-
-  big_elongation: 3.0
   big_radius: 20
+  big_elongation: 3.0
   big_vf: 0.33
-
   small_radius: 10
   small_vf: 0.12

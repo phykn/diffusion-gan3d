@@ -67,11 +67,11 @@ def test_sr_resume_matches_an_unbroken_run_without_the_lr_run(
         assert before[tag] | after[tag] == expected[tag], tag
 
 
-def _sample_file(folder, images, **tune):
+def _sample_file(folder, images, **stages):
     sample = yaml.safe_load((TINY / "tiny_real.yaml").read_text())
     sample["images"] = {plane: str(images) for plane in ("xy", "xz", "yz")}
-    for stage, values in tune.items():
-        sample["tune"][stage].update(values)
+    for stage, values in stages.items():
+        sample[stage].update(values)
     path = folder / "sample.yaml"
     path.write_text(yaml.safe_dump(sample), encoding="utf-8")
     return path

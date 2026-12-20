@@ -35,7 +35,6 @@ def load_sample(sample):
             folders = [folders] if isinstance(folders, str) else folders
             images[plane] = [shorten_path(folder) for folder in folders]
     values["images"] = images
-    values["tune"] = values["tune"] or {}
     values["name"] = path.stem
     return values
 
@@ -58,5 +57,5 @@ def build_stage_configs(sample):
     configs = {}
     for stage in STAGES:
         values = {"stage": stage, "nickname": sample["name"], "data": data}
-        configs[stage] = build_config(merge(values, sample["tune"].get(stage) or {}))
+        configs[stage] = build_config(merge(values, sample[stage] or {}))
     return configs

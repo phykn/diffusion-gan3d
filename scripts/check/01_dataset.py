@@ -49,13 +49,10 @@ def main(argv=None):
     source.add_argument(
         "--sample",
         default="real",
-        help="Name in config/samples/ or a sample YAML path (default: default).",
+        help="Name in config/samples/ or a sample YAML path (default: real).",
     )
     add_out_argument(parser)
     add_seed_argument(parser)
-    parser.add_argument(
-        "--view", action="store_true", help="Show the preview in a window."
-    )
     preview_dataset(parser.parse_args(argv))
 
 
@@ -92,8 +89,6 @@ def preview_dataset(args):
     output = out / "crops.png"
     fig.savefig(output, dpi=150)
     path_field("Preview", output)
-    if args.view:
-        plt.show()
     plt.close(fig)
 
 

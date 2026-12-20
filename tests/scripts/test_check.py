@@ -31,7 +31,6 @@ HR_REPORT = {
     "lr_phase_fractions",
     "hr_label_phase_fractions",
     "hr_label_coarse_mae",
-    "has_measured_3d_reference",
 }
 
 
@@ -159,8 +158,6 @@ def test_tilt(tiny_lr_run, tiny_anode, tiny_anode_lr_run, tmp_path):
         *common,
         "--real",
         real,
-        "--real-stride",
-        2,
         "--out",
         out,
     )

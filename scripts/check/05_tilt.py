@@ -10,10 +10,10 @@ from scripts.check.common import (
     add_depth_arguments,
     add_device_argument,
     add_out_argument,
+    add_run_argument,
     add_seed_argument,
     depth_options,
     find_export,
-    non_negative_int,
     positive_int,
     prepare_output,
     write_json,
@@ -30,85 +30,52 @@ def main(argv=None):
         description="Compare the signed particle tilt balance of generated and real "
         "volumes."
     )
+    add_run_argument(parser, "lr")
     parser.add_argument(
-        "--run",
+        "--real",
         type=Path,
-        help="Training run (run/NAME, NAME, NAME-lr) whose LR model to sample.",
-    )
-    parser.add_argument(
-        "--volumes", type=Path, nargs="*", default=[], help="Generated TIFF volumes."
-    )
-    parser.add_argument(
-        "--real", type=Path, nargs="*", default=[], help="Real TIFF volumes."
-    )
-    parser.add_argument(
-        "--real-stride",
-        type=positive_int,
-        default=1,
-        help="Subsample real volumes to the generated voxel scale, e.g. 2 for "
-        "128 -> 64 (default: 1).",
+        nargs="*",
+        default=[],
+        help="Real TIFF volumes at the source resolution.",
     )
     parser.add_argument(
         "--samples",
         type=positive_int,
         default=6,
-        help="Volumes to generate with --run (default: 6).",
+        help="Volumes to generate (default: 6).",
     )
     add_depth_arguments(parser)
     add_seed_argument(parser)
-    parser.add_argument(
-        "--phases",
-        type=int,
-        nargs="*",
-        help="Phases to measure (default: every phase except the pore phase 0).",
-    )
-    parser.add_argument(
-        "--threshold",
-        type=float,
-        default=0.05,
-        help="Smallest |slope| counted as tilted (default: 0.05).",
-    )
-    parser.add_argument(
-        "--min-voxels",
-        type=non_negative_int,
-        default=8,
-        help="Smallest particle measured (default: 8).",
-    )
     add_out_argument(parser)
     add_device_argument(parser)
-    args = parser.parse_args(argv)
-    if args.run is None and not args.volumes:
-        parser.error("give --run or --volumes.")
-    check_tilt(args)
+    check_tilt(parser.parse_args(argv))
 
 
 def check_tilt(args):
     section("Particle tilt check")
     out = prepare_output(args, __file__)
 
-    generated = [load_labels(path) for path in args.volumes]
-    depths = slice(None)
-    if args.run is not None:
-        volumes, depths = generate_volumes(args)
-        generated += volumes
-    stride = args.real_stride
-    # A generated sample covers only its own depths; compare the same depths of
-    # the real volumes, whose row 0 is the coating surface.
+    weight = find_export(args.run, "lr")
+    path_field("Weights", weight)
+    api = LowResolutionAPI(weight, args.device)
+    generated = generate_volumes(api, args)
+    # Compare the same depths of the real volumes, whose row 0 is the coating
+    # surface, subsampled to the LR voxel.
+    stride = round(api.pixels_per_voxel)
+    depths = source_depths(api, depth_options(args)["depth_origin"], len(generated[0]))
     real = [
         load_labels(path)[depths][::stride, ::stride, ::stride] for path in args.real
     ]
 
-    phases = args.phases or sorted(
+    phases = sorted(
         {int(p) for volume in generated + real for p in np.unique(volume)}
         - {PORE_PHASE}
     )
-    report = {"threshold": args.threshold, "phases": {}}
+    report = {"phases": {}}
     for phase in phases:
-        entry = {
-            "generated": tilt_balance(generated, phase, args.threshold, args.min_voxels)
-        }
+        entry = {"generated": tilt_balance(generated, phase)}
         if real:
-            entry["real"] = tilt_balance(real, phase, args.threshold, args.min_voxels)
+            entry["real"] = tilt_balance(real, phase)
         report["phases"][phase] = entry
         print_phase(phase, entry)
     emit()
@@ -119,10 +86,7 @@ def load_labels(path):
     return np.asarray(load_volume(path))
 
 
-def generate_volumes(args):
-    weight = find_export(args.run, "lr")
-    path_field("Weights", weight)
-    api = LowResolutionAPI(weight, args.device)
+def generate_volumes(api, args):
     volumes = []
     status(f"Generating {args.samples} samples")
     for index in range(args.samples):
@@ -130,8 +94,7 @@ def generate_volumes(args):
             api.generate(seed=args.seed + index, **depth_options(args)).numpy()
         )
         emit(paint(f"  sample {index + 1}/{args.samples} done", "dim"))
-    origin = depth_options(args)["depth_origin"]
-    return volumes, source_depths(api, origin, len(volumes[0]))
+    return volumes
 
 
 def source_depths(api, origin, depth):

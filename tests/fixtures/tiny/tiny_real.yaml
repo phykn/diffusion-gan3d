@@ -9,31 +9,31 @@ images:
 sr_size: 32
 lr_size: 16
 
-tune:
-  lr:
-    model:
-      generator: {channels: [8, 16, 32, 32], embedding_channels: 32, latent_channels: 16}
-      diffusion: {num_steps: 2}
-      critic: {channels: [8, 16, 32, 32]}
-    train:
-      total_steps: 1
-      real_batch_size: 2
-      slice_pairs_per_plane: 2
-      export_every_steps: 1
-      checkpoint_every_steps: 1
-      structure_every_steps: 1
-      evaluation_volumes: 1
-  sr:
-    model:
-      generator: {channels: [8, 16, 32, 32], embedding_channels: 32, latent_channels: 16}
-      diffusion: {num_steps: 2}
-      critic: {channels: [8, 16, 32]}
-    lr_bank: {size: 2, refresh_every_steps: 1}
-    train:
-      total_steps: 1
-      real_batch_size: 2
-      slice_pairs_per_plane: 2
-      export_every_steps: 1
-      checkpoint_every_steps: 1
-      structure_every_steps: 1
-      evaluation_volumes: 1
+lr:
+  model:
+    generator: {channels: [8, 16, 32, 32], embedding_channels: 32, latent_channels: 16}
+    diffusion: {num_steps: 2}
+    critic: {channels: [8, 16, 32, 32]}
+  train:
+    total_steps: 1
+    real_batch_size: 2
+    slice_pairs_per_plane: 2
+    export_every_steps: 1
+    checkpoint_every_steps: 1
+    structure_every_steps: 1
+    evaluation_volumes: 1
+
+sr:
+  model:
+    generator: {channels: [8, 16, 32, 32], embedding_channels: 32, latent_channels: 16}
+    diffusion: {num_steps: 2}
+    critic: {channels: [8, 16, 32]}
+  lr_bank: {size: 2, refresh_every_steps: 1}
+  train:
+    total_steps: 1
+    real_batch_size: 2
+    slice_pairs_per_plane: 2
+    export_every_steps: 1
+    checkpoint_every_steps: 1
+    structure_every_steps: 1
+    evaluation_volumes: 1

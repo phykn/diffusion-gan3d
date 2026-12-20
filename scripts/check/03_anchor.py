@@ -4,7 +4,6 @@ import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-import numpy as np
 import torch
 from matplotlib.patches import Rectangle
 
@@ -13,13 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.check.common import (
     add_generation_arguments,
     depth_options,
-    middle_slices,
     non_negative_int,
     prepare_check,
     save_results,
-    show_difference,
-    show_labels,
-    show_napari,
+    show_volumes,
     write_json,
 )
 from src.api import LowResolutionAPI, PlaneAnchor
@@ -83,18 +79,16 @@ def check_anchors(args, parser):
     section("Anchor check")
     prepare_check(args, __file__)
     api = LowResolutionAPI(args.weight, args.device)
-    setup = build_anchors(args, api, parser)
-    anchors, indices, target, labels = (
-        setup.anchors,
-        setup.indices,
-        setup.target,
-        setup.labels,
-    )
+    if args.anchor is None:
+        setup = reference_anchors(args, api, parser)
+    else:
+        setup = real_anchor(args, api)
+    indices, labels = setup.indices, setup.labels
     if indices:
         field("Guidance", f"{args.guidance:.2f}")
     options = {"seed": args.seed + 1, **depth_options(args)}
     status("Generating anchored sample")
-    generated = api.generate(anchors, guidance=args.guidance, **options)
+    generated = api.generate(setup.anchors, guidance=args.guidance, **options)
     # The same noise without anchors shows what the anchors changed.
     baseline = api.generate(**options)
     save_results(generated, args, api.num_phases)
@@ -102,7 +96,7 @@ def check_anchors(args, parser):
     profile = measure_distance_divergence(generated, baseline, indices, args.axis)
     smoothness = measure_slice_smoothness(generated, indices, args.axis, baseline)
     if labels is None:
-        match = anchor_accuracy(generated, target, indices, args.axis)
+        match = anchor_accuracy(generated, setup.target, indices, args.axis)
     else:
         match = voxel_accuracy(generated.movedim(args.axis, 0)[indices[0]], labels)
     section("Quality")
@@ -128,7 +122,6 @@ def check_anchors(args, parser):
         report["boundary"] = dataclasses.asdict(boundary)
     print_anchor_effect(smoothness, profile, "anchor" if labels is None else "boundary")
     path_field("Report", write_json(args.out / "anchor.json", report))
-    show_view = args.view and not args.napari
     if labels is not None:
         render_strip(
             generated,
@@ -137,12 +130,8 @@ def check_anchors(args, parser):
             args.side,
             api.num_phases,
             args.out / "volume_continuation.png",
-            show=show_view,
         )
-    elif show_view:
-        show_result(generated, target, indices, args.axis, api.num_phases)
-    if args.napari:
-        show_napari(generated)
+    show_volumes(args, unanchored=baseline, anchored=generated)
 
 
 @dataclasses.dataclass
@@ -155,12 +144,6 @@ class AnchorSetup:
     target: torch.Tensor | None = None
     labels: torch.Tensor | None = None
     source: dict | None = None
-
-
-def build_anchors(args, api, parser):
-    if args.anchor is None:
-        return reference_anchors(args, api, parser)
-    return real_anchor(args, api)
 
 
 def reference_anchors(args, api, parser):
@@ -270,73 +253,7 @@ def format_ratio(value):
     return "n/a" if value is None else f"{value:.2f}x"
 
 
-def show_result(vol, target, indices, axis, num_phases):
-    slices = vol.movedim(axis, 0)
-    index = select_display_index(slices.shape[0], indices)
-    target_plane = target.movedim(axis, 0)[index]
-    gen_plane = slices[index]
-    accuracy = voxel_accuracy(gen_plane, target_plane)
-    fig, panels = plt.subplots(3, 3, figsize=(10, 9))
-
-    reference = "1. Input anchor" if indices else "1. Reference center"
-    show_labels(panels[0, 0], target_plane, num_phases, reference)
-    show_labels(panels[0, 1], gen_plane, num_phases, "2. Anchor-guided output")
-    show_difference(
-        panels[0, 2], gen_plane != target_plane, "3. Difference (red = mismatch)"
-    )
-
-    before = max(0, index - 1)
-    after = min(slices.shape[0] - 1, index + 1)
-    neighbors = (
-        (before, f"4. Before (slice {before})"),
-        (index, f"5. Anchor position (slice {index})"),
-        (after, f"6. After (slice {after})"),
-    )
-    for panel, (slice_idx, title) in zip(panels[1], neighbors, strict=True):
-        show_labels(panel, slices[slice_idx], num_phases, title)
-
-    views = middle_slices(vol)
-    orth_axes = tuple(value for value in (0, 1, 2) if value != axis)
-    for panel, view_axis in zip(panels[2, :2], orth_axes, strict=True):
-        view = views[view_axis]
-        # Put the anchor axis on rows so anchor planes show as horizontal lines.
-        anchor_dim = axis if axis < view_axis else axis - 1
-        oriented = view if anchor_dim == 0 else view.T
-        show_labels(
-            panel, oriented, num_phases, f"Orthogonal view from axis {view_axis}"
-        )
-
-    anchor_map = panels[2, 2]
-    anchor_map.imshow(
-        np.ones((slices.shape[0], slices.shape[-1]), dtype=np.uint8),
-        cmap="gray",
-        vmin=0,
-        vmax=1,
-        interpolation="nearest",
-    )
-    for anchor_idx in indices:
-        anchor_map.axhline(anchor_idx, color="#e63946", linewidth=1.5)
-    anchor_map.set_title("9. Anchor positions (red)")
-    anchor_map.axis("off")
-
-    mode = "Distributed anchors" if indices else "Unanchored baseline"
-    score_label = "anchor" if indices else "reference center"
-    fig.suptitle(
-        f"{mode} · {score_label} {100 * accuracy:.1f}% matched\n"
-        f"{len(indices)} {PLANES[axis]} planes · slice {index}"
-    )
-    fig.tight_layout(rect=(0, 0, 1, 0.93))
-    plt.show()
-
-
-def select_display_index(size, indices):
-    center = size // 2
-    if not indices:
-        return center
-    return min(indices, key=lambda index: (abs(index - center), index))
-
-
-def render_strip(volume, anchor, axis, side, num_phases, output, show):
+def render_strip(volume, anchor, axis, side, num_phases, output):
     slices = volume.movedim(axis, 0)
     if side == "end":
         slices = slices.flip(0)
@@ -385,8 +302,6 @@ def render_strip(volume, anchor, axis, side, num_phases, output, show):
     figure.tight_layout()
     figure.savefig(output, dpi=160, bbox_inches="tight")
     path_field("Figure", output)
-    if show:
-        plt.show()
     plt.close(figure)
 
 

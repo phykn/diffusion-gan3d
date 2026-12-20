@@ -4,7 +4,6 @@ from datetime import datetime
 from pathlib import Path
 
 import matplotlib.pyplot as plt
-from matplotlib.colors import ListedColormap
 
 from src.axes import PLANES
 from src.config.io import PROJECT_ROOT, load_generation_settings
@@ -12,9 +11,6 @@ from src.console import path_field
 from src.device import default_device
 from src.export import VERSION, read_export, resolve_export
 from src.storage import save_volume
-
-DIFF_CMAP = ListedColormap(("#f7f7f7", "#e63946"))
-
 
 # Flags -------------------------------------------------------------------
 
@@ -70,12 +66,9 @@ def add_out_argument(parser):
     )
 
 
-def add_view_arguments(parser):
+def add_view_argument(parser):
     parser.add_argument(
-        "--view", action="store_true", help="Show the result in a slice viewer."
-    )
-    parser.add_argument(
-        "--napari", action="store_true", help="Show the 3D phase volume in Napari."
+        "--view", action="store_true", help="Open the result in the Napari 3D viewer."
     )
 
 
@@ -125,7 +118,7 @@ def add_generation_arguments(parser, *, guidance=True):
         add_guidance_argument(parser)
     add_depth_arguments(parser)
     add_out_argument(parser)
-    add_view_arguments(parser)
+    add_view_argument(parser)
     add_device_argument(parser)
 
 
@@ -167,8 +160,7 @@ def newest_export(stage):
 
 
 def prepare_output(args, script):
-    if not getattr(args, "view", False):
-        plt.switch_backend("Agg")
+    plt.switch_backend("Agg")
     if args.out is None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         args.out = PROJECT_ROOT / "checks" / f"{stamp}_{Path(script).stem}"
@@ -240,14 +232,6 @@ def show_labels(panel, image, num_phases, title):
     panel.axis("off")
 
 
-def show_difference(panel, mask, title, **options):
-    panel.imshow(
-        mask.numpy(), cmap=DIFF_CMAP, vmin=0, vmax=1, interpolation="nearest", **options
-    )
-    panel.set_title(title)
-    panel.axis("off")
-
-
 def slice_figure(volume, num_phases):
     fig, panels = plt.subplots(1, 3, figsize=(10, 4))
     for panel, plane, image in zip(panels, PLANES, middle_slices(volume), strict=True):
@@ -256,25 +240,22 @@ def slice_figure(volume, num_phases):
     return fig
 
 
-def show_slices(volume, num_phases, title):
-    fig = slice_figure(volume, num_phases)
-    fig.suptitle(title)
-    fig.tight_layout()
-    plt.show()
-
-
-def show_napari(volume, name="Generated output"):
+def show_volumes(args, **volumes):
+    """Open the volumes as Napari label layers when --view is given; LR layers
+    are scaled to the last volume's grid."""
+    if not args.view:
+        return
     import napari
 
     viewer = napari.Viewer()
-    viewer.add_labels(volume.numpy(), name=name)
+    size = list(volumes.values())[-1].shape[0]
+    for name, volume in volumes.items():
+        scale = size / volume.shape[0]
+        viewer.add_labels(
+            volume.cpu().numpy(),
+            name=name,
+            scale=(scale,) * 3,
+            translate=((scale - 1) / 2,) * 3,
+        )
     viewer.dims.ndisplay = 3
     napari.run()
-
-
-def show(volume, args, num_phases, title):
-    """The viewer the flags ask for; none by default."""
-    if args.napari:
-        show_napari(volume)
-    elif args.view:
-        show_slices(volume, num_phases, title)

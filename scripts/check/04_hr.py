@@ -15,13 +15,12 @@ from scripts.check.common import (
     add_out_argument,
     add_run_argument,
     add_seed_argument,
-    add_view_arguments,
+    add_view_argument,
     depth_options,
     find_export,
     format_phases,
-    non_negative_int,
-    positive_int,
     prepare_output,
+    show_volumes,
     write_json,
 )
 from src.api import SuperResolutionAPI, lr_fractions
@@ -49,17 +48,7 @@ def main(argv=None):
     add_seed_argument(parser)
     add_guidance_argument(parser, "LR anchors and target fractions")
     add_depth_arguments(parser)
-    parser.add_argument(
-        "--tile-size",
-        type=positive_int,
-        help="HR tile edge (default: SR training size).",
-    )
-    parser.add_argument(
-        "--overlap",
-        type=non_negative_int,
-        help="HR overlap (default: scale-aligned, at most 8).",
-    )
-    add_view_arguments(parser)
+    add_view_argument(parser)
     check_refinement(parser.parse_args(argv))
 
 
@@ -70,8 +59,7 @@ def check_refinement(args):
     path_field("SR weights", weight)
     sr = SuperResolutionAPI(weight, args.device)
     low = read_low_resolution(sr, args)
-    tile_size, default_overlap = sr.default_tiling(args.tile_size)
-    overlap = default_overlap if args.overlap is None else args.overlap
+    tile_size, overlap = sr.default_tiling()
     status(f"Refining LR {tuple(low.shape[-3:])}")
     high = sr.refine(
         low,
@@ -112,7 +100,6 @@ def check_refinement(args):
         "lr_phase_fractions": low_probs.mean((0, 2, 3, 4)).tolist(),
         "hr_label_phase_fractions": phase_fractions(high, sr.num_phases).tolist(),
         "hr_label_coarse_mae": coarse_error / low_probs.numel(),
-        "has_measured_3d_reference": False,
     }
     write_json(root / "report.json", report)
     field("HR shape", tuple(high.shape))
@@ -121,27 +108,8 @@ def check_refinement(args):
     metric("HR phase VF", format_phases(report["hr_label_phase_fractions"]))
     metric("Coarse MAE", f"{report['hr_label_coarse_mae']:.4f}")
     path_field("Comparison", root / "comparison.png")
-    comparison(
-        low_labels.cpu(),
-        high.cpu(),
-        sr.num_phases,
-        root / "comparison.png",
-        show=args.view and not args.napari,
-    )
-    if args.napari:
-        import napari
-
-        viewer = napari.Viewer()
-        scale = sr.scale
-        viewer.add_labels(
-            low_labels.cpu().numpy(),
-            name="LR",
-            scale=(scale,) * 3,
-            translate=((scale - 1) / 2,) * 3,
-        )
-        viewer.add_labels(high.cpu().numpy(), name="Generated HR")
-        viewer.dims.ndisplay = 3
-        napari.run()
+    comparison(low_labels.cpu(), high.cpu(), sr.num_phases, root / "comparison.png")
+    show_volumes(args, lr=low_labels, hr=high)
 
 
 def read_low_resolution(sr, args):
@@ -161,7 +129,7 @@ def read_low_resolution(sr, args):
     return low
 
 
-def comparison(low, high, phases, path, show):
+def comparison(low, high, phases, path):
     fig, panels = plt.subplots(3, 3, figsize=(10, 10))
     for row, (title, volume) in enumerate(
         (("LR", low), ("Nearest baseline", high), ("Generated HR", high))
@@ -191,8 +159,6 @@ def comparison(low, high, phases, path, show):
     fig.suptitle("Same field of view — generated HR has no measured 3D reference")
     fig.tight_layout()
     fig.savefig(path, dpi=160)
-    if show:
-        plt.show()
     plt.close(fig)
 
 

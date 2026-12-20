@@ -52,7 +52,7 @@ check_lr() {
   real=(data/simul/$name/volumes/*.tiff(N))
   if (( $#real )); then
     step "Check particle tilt vs real" $PY scripts/check/05_tilt.py \
-      --run "$run-lr" --real "${real[@]}" --real-stride 2
+      --run "$run-lr" --real "${real[@]}"
   fi
 }
 

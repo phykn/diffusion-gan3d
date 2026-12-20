@@ -1,4 +1,3 @@
-import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -6,14 +5,9 @@ import tifffile
 import yaml
 from PIL import Image
 
-from scripts.simul.src.anode import (
-    GRAPHITE,
-    SILICON,
-    check_anode,
-    pack_anode,
-    vf_profile,
-)
-from scripts.simul.src.geometry import check_geometry, pack
+from scripts.simul.src.anode import GRAPHITE, SILICON, check_anode, pack_anode
+from scripts.simul.src.packing import vf_profile
+from scripts.simul.src.particles import BIG, SMALL, check_particles, pack_particles
 from src.axes import AXES
 from src.config.io import resolve_path
 
@@ -55,11 +49,8 @@ def generate(cfg):
     }
     volumes, measured = [], []
     slices = {axis: [] for axis in AXES}
-    jammed = set()
     for index in range(count):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            volume = pack_volume(**geometry, rng=rng)
+        volume = pack_volume(**geometry, rng=rng)
         stem = f"volume_{index:03d}"
         path = volume_dir / f"{stem}.tiff"
         tifffile.imwrite(path, volume)
@@ -68,20 +59,9 @@ def generate(cfg):
             name: float((volume == label).mean()) for name, label in phases.items()
         }
         measured.append(fractions)
-        if caught:
-            jammed.update(name for name in phases if fractions[name] < targets[name])
         for axis, folder in slice_dirs.items():
             slices[axis].extend(write_slices(volume, axis, folder, stem))
 
-    if jammed:
-        detail = ", ".join(
-            f"{name} {np.mean([row[name] for row in measured]):.3f} (target {targets[name]:.3f})"
-            for name in sorted(jammed)
-        )
-        warnings.warn(
-            f"random packing jammed below the configured fractions: {detail}",
-            stacklevel=2,
-        )
     manifest = {
         "geometry": {"kind": kind, **geometry},
         "depth_axis": "z",
@@ -104,9 +84,9 @@ def prepare_geometry(values):
     values = dict(values)
     kind = values.pop("kind", "particles")
     if kind == "particles":
-        geometry = {"big_elongation": 1.0, "radius_gradient": [1.0, 1.0], **values}
-        check_geometry(**geometry)
-        return kind, geometry, pack, {"big_vf": 2, "small_vf": 1}
+        geometry = {"big_elongation": 1.0, **values}
+        check_particles(**geometry)
+        return kind, geometry, pack_particles, {"big_vf": BIG, "small_vf": SMALL}
     if kind == "anode":
         geometry = {"size_spread": 0.0, "min_section": 0, **values}
         check_anode(**geometry)
