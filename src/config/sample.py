@@ -26,7 +26,7 @@ def load_sample(sample):
         values = to_dict(parse(Sample, load_yaml(path)))
     except ValueError as error:
         raise ValueError(
-            f"{path.name}: {error}; see config/samples/default.yaml."
+            f"{path.name}: {error}; see config/samples/example.yaml."
         ) from None
     images = {}
     for plane in PLANES:

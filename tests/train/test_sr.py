@@ -68,7 +68,7 @@ def test_sr_resume_matches_an_unbroken_run_without_the_lr_run(
 
 
 def _sample_file(folder, images, **tune):
-    sample = yaml.safe_load((TINY / "tiny_default.yaml").read_text())
+    sample = yaml.safe_load((TINY / "tiny_example.yaml").read_text())
     sample["images"] = {plane: str(images) for plane in ("xy", "xz", "yz")}
     for stage, values in tune.items():
         sample["tune"][stage].update(values)
@@ -79,7 +79,7 @@ def _sample_file(folder, images, **tune):
 
 def test_a_mismatched_sr_stops_before_lr_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    sample = _sample_file(tmp_path, TINY / "default", sr={"data": {"lr_size": 8}})
+    sample = _sample_file(tmp_path, TINY / "example", sr={"data": {"lr_size": 8}})
     with pytest.raises(ValueError, match="data.lr_size 16 \\(LR\\) != 8"):
         train.main([str(sample), "--run-dir", str(tmp_path / "run" / "x")])
     assert not (tmp_path / "run").exists()

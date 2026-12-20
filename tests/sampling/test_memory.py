@@ -33,18 +33,18 @@ def probe(export, device, options):
 
 
 @pytest.fixture(scope="module")
-def default_configs():
-    return build_stage_configs(load_sample("default"))
+def example_configs():
+    return build_stage_configs(load_sample("example"))
 
 
 @pytest.fixture(scope="module")
-def default_lr_export(random_export, default_configs):
-    return random_export(default_configs["lr"], "lr")
+def example_lr_export(random_export, example_configs):
+    return random_export(example_configs["lr"], "lr")
 
 
 @pytest.fixture(scope="module")
-def default_sr_export(random_export, default_configs):
-    return random_export(default_configs["sr"], "sr", lr=default_configs["lr"])
+def example_sr_export(random_export, example_configs):
+    return random_export(example_configs["sr"], "sr", lr=example_configs["lr"])
 
 
 @pytest.mark.gpu_memory
@@ -58,8 +58,8 @@ def default_sr_export(random_export, default_configs):
         {"blocks": [2, 2, 2], "fractions": [0.4, 0.6]},
     ],
 )
-def test_measured_gpu_memory_stays_under_the_estimate(default_lr_export, options):
-    measured = probe(default_lr_export, GPU, options)
+def test_measured_gpu_memory_stays_under_the_estimate(example_lr_export, options):
+    measured = probe(example_lr_export, GPU, options)
     assert measured["device_peak"] <= measured["device_bytes"], measured
     assert measured["host_peak"] <= measured["host_bytes"], measured
 
@@ -71,8 +71,8 @@ def test_measured_gpu_memory_stays_under_the_estimate(default_lr_export, options
     [{"low": 64}, {"low": 128, "tile_size": "default"}],
     ids=["128 one tile", "256 default tiling"],
 )
-def test_measured_gpu_sr_memory_stays_under_the_estimate(default_sr_export, options):
-    measured = probe(default_sr_export, GPU, options)
+def test_measured_gpu_sr_memory_stays_under_the_estimate(example_sr_export, options):
+    measured = probe(example_sr_export, GPU, options)
     assert measured["device_peak"] <= measured["device_bytes"], measured
     assert measured["host_peak"] <= measured["host_bytes"], measured
 

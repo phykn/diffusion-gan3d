@@ -53,7 +53,7 @@ def run(args):
 
 
 def stage_configs(args):
-    configs = build_stage_configs(load_sample(args.sample or "default"))
+    configs = build_stage_configs(load_sample(args.sample or "example"))
     if args.steps is not None:
         configs["lr"] = change_setting(configs["lr"], "train.total_steps", args.steps)
     if args.sr_steps is not None:

@@ -1,0 +1,7 @@
+images:
+  xy: data/example
+  xz: data/example
+  yz: data/example
+
+sr_size: 128
+lr_size: 64

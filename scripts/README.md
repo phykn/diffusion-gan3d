@@ -16,7 +16,7 @@ folder). Scripts only save files; `--view` opens a slice viewer and `--napari` a
 ```bash
 python scripts/check/02_generate.py --run my-run --blocks 2 2 2
 python scripts/check/02_generate.py --run my-run --fractions 0.35 0.65
-python scripts/check/03_anchor.py --run my-run --anchor data/sample.png --plane xz
+python scripts/check/03_anchor.py --run my-run --anchor data/example/sample.png --plane xz
 ```
 
 - `--blocks D H W` sets the `(z, y, x)` size to `patch + (n - 1) * (patch - 2 * overlap)`,
@@ -53,9 +53,9 @@ python scripts/check/03_anchor.py --run my-run --anchor data/sample.png --plane 
 
 ## Training options
 
-On macOS, `scripts/commands/train_default.command` (and `train_anode.command` for the simulated
+On macOS, `scripts/commands/train_example.command` (and `train_anode.command` for the simulated
 anode) runs the README training steps on double-click in Finder; the `_1st`/`_2nd` variants split LR
-and SR. `STEPS=200 SR_STEPS=200 scripts/commands/train_default.command` makes a short trial.
+and SR. `STEPS=200 SR_STEPS=200 scripts/commands/train_example.command` makes a short trial.
 `--resume` continues one interrupted stage ([Save and resume](#save-and-resume)).
 During the first `burn_in.steps` steps (LR 5000, SR 2500) a cosine curve moves the
 learning rates to `burn_in.lr_scale` (0.25) of `optim.*_lr`, Adam β2 from
@@ -80,7 +80,7 @@ checkpointing is off; when memory is short, `model.gradient_checkpointing: true`
 ### Sample fields
 
 A sample is one file in [config/samples/](../config/samples/); copy
-[default.yaml](../config/samples/default.yaml) to add one.
+[example.yaml](../config/samples/example.yaml) to add one.
 
 - `images` maps `xy`, `xz`, and `yz` to folders of 2D uint8 label images (`.png`, `.tif`,
   `.tiff`, `.bmp`, or `.pgm` directly inside) with one shared pixel size. The default
@@ -96,7 +96,7 @@ A sample is one file in [config/samples/](../config/samples/); copy
 
 Code defaults ([src/config/schema.py](../src/config/schema.py)) apply first, then `tune`.
 An unknown key, wrong type, or out-of-range value stops with its key path.
-`python train.py default --show` prints the full YAML of both stages, code defaults
+`python train.py example --show` prints the full YAML of both stages, code defaults
 included.
 
 ### Side images

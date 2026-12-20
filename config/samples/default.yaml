@@ -1,7 +1,0 @@
-images:
-  xy: data
-  xz: data
-  yz: data
-
-sr_size: 128
-lr_size: 64

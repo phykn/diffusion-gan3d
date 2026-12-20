@@ -110,7 +110,7 @@ def test_path_map_moves_the_image_folders(tiny_lr_run, tmp_path):
         steps=2,
         path_map=[("tests/fixtures/tiny", str(moved))],
     )
-    assert str(moved / "default") in (run / "train.yaml").read_text()
+    assert str(moved / "example") in (run / "train.yaml").read_text()
 
 
 def test_unfinished_stage_prints_the_resume_command(tiny_sample, tiny_lr_run, tmp_path):
