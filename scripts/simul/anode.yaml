@@ -1,5 +1,5 @@
 output:
-  data_dir: data/generated/anode
+  data_dir: data/simul/anode
   count: 2
   seed: 0
 

@@ -16,7 +16,7 @@ folder). Scripts only save files; `--view` opens a slice viewer and `--napari` a
 ```bash
 python scripts/check/02_generate.py --run my-run --blocks 2 2 2
 python scripts/check/02_generate.py --run my-run --fractions 0.35 0.65
-python scripts/check/03_anchor.py --run my-run --anchor data/example/sample.png --plane xz
+python scripts/check/03_anchor.py --run my-run --anchor data/real/sample.png --plane xz
 ```
 
 - `--blocks D H W` sets the `(z, y, x)` size to `patch + (n - 1) * (patch - 2 * overlap)`,
@@ -53,9 +53,10 @@ python scripts/check/03_anchor.py --run my-run --anchor data/example/sample.png 
 
 ## Training options
 
-On macOS, `scripts/commands/train_example.command` (and `train_anode.command` for the simulated
-anode) runs the README training steps on double-click in Finder; the `_1st`/`_2nd` variants split LR
-and SR. `STEPS=200 SR_STEPS=200 scripts/commands/train_example.command` makes a short trial.
+On macOS, `scripts/commands/train_real.command` (and `train_anode.command`,
+`train_particles.command` for the simulated samples, which generate their data first if
+it is missing) runs the README training steps on double-click in Finder; the `_1st`/`_2nd`
+variants split LR and SR. `STEPS=200 SR_STEPS=200 scripts/commands/train_real.command` makes a short trial.
 `--resume` continues one interrupted stage ([Save and resume](#save-and-resume)).
 During the first `burn_in.steps` steps (LR 5000, SR 2500) a cosine curve moves the
 learning rates to `burn_in.lr_scale` (0.25) of `optim.*_lr`, Adam β2 from
@@ -80,7 +81,7 @@ checkpointing is off; when memory is short, `model.gradient_checkpointing: true`
 ### Sample fields
 
 A sample is one file in [config/samples/](../config/samples/); copy
-[example.yaml](../config/samples/example.yaml) to add one.
+[real.yaml](../config/samples/real.yaml) to add one.
 
 - `images` maps `xy`, `xz`, and `yz` to folders of 2D uint8 label images (`.png`, `.tif`,
   `.tiff`, `.bmp`, or `.pgm` directly inside) with one shared pixel size. The default
@@ -96,7 +97,7 @@ A sample is one file in [config/samples/](../config/samples/); copy
 
 Code defaults ([src/config/schema.py](../src/config/schema.py)) apply first, then `tune`.
 An unknown key, wrong type, or out-of-range value stops with its key path.
-`python train.py example --show` prints the full YAML of both stages, code defaults
+`python train.py real --show` prints the full YAML of both stages, code defaults
 included.
 
 ### Side images
@@ -181,13 +182,16 @@ downsampled output and the LR input.
 
 `python scripts/simul/run.py --config <file>` writes 3D TIFFs (`volumes/`), per-axis slice
 PNGs (`slices/0..2` for `xy`, `xz`, `yz`), and `simulation.yaml` (targets and measured
-fractions) to the config's `output.data_dir`, under `data/generated/` in the shipped
+fractions) to the config's `output.data_dir`, under `data/simul/` in the shipped
 configs. Its `volumes/` and `slices/0..2` must be empty or absent. A sample trains on the
-slices by pointing `images` at `<data_dir>/slices/0`, `1`, and `2`, as
-[anode.yaml](../config/samples/anode.yaml) does.
+slices by pointing `images` at `<data_dir>/slices/0`, `1`, and `2`. The three samples
+are `real` (a real label image, `data/real/`) and the simulated `anode` and
+`particles`; each simulated sample has a config of the same name in `scripts/simul/`
+and data in `data/simul/<name>/`.
 
-- Default `kind: particles` ([geometry.py](simul/src/geometry.py)): elongated phase 2
-  and spherical phase 1 particles. y and x wrap periodically, and z does too unless
+- Default `kind: particles` ([geometry.py](simul/src/geometry.py),
+  [particles.yaml](simul/particles.yaml)): elongated phase 2 and spherical phase 1
+  particles. y and x wrap periodically, and z does too unless
   `radius_gradient` varies with height.
 - `kind: anode` ([anode.py](simul/src/anode.py), [anode.yaml](simul/anode.yaml)):
   tilted graphite flakes (1) and silicon spheres (2) in pores (0). A `*_vf` list sets

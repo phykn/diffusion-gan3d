@@ -88,7 +88,7 @@ def test_the_real_crops_are_those_behind_the_assets():
     from src.config.sample import build_stage_configs, load_sample
     from src.stats.sections import label_sections, section_errors
 
-    configs = build_stage_configs(load_sample("example"))
+    configs = build_stage_configs(load_sample("real"))
     for stage, module, size in (
         ("lr", evaluate_lr, configs["lr"].data.lr_size),
         ("sr", evaluate_sr, configs["sr"].data.sr_size),

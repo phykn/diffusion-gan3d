@@ -1,10 +1,10 @@
-# Tiny example sample for tests: a 64 x 64 piece of data/example/sample.png,
+# Tiny real sample for tests: a 64 x 64 piece of data/real/sample.png,
 # crop 32 -> LR 16 -> SR x2, with small networks, two diffusion steps and one
 # training step that saves, exports and scores.
 images:
-  xy: tests/fixtures/tiny/example
-  xz: tests/fixtures/tiny/example
-  yz: tests/fixtures/tiny/example
+  xy: tests/fixtures/tiny/real
+  xz: tests/fixtures/tiny/real
+  yz: tests/fixtures/tiny/real
 
 sr_size: 32
 lr_size: 16

@@ -33,13 +33,13 @@ python -m pip install -r requirements.txt
 ## Train
 
 Training has two stages. The **LR** (low-resolution) model generates the structure from
-noise at `lr_size` voxels per `sr_size` source pixels (64 per 128 in the example sample).
+noise at `lr_size` voxels per `sr_size` source pixels (64 per 128 in the real sample).
 The **SR** (super-resolution) model then refines LR volumes to the source resolution,
 `sr_size / lr_size` times finer (an integer of 2 or more).
 
 ```bash
-python scripts/check/01_dataset.py --sample example
-python train.py example --run-dir "run/my-run"
+python scripts/check/01_dataset.py --sample real
+python train.py real --run-dir "run/my-run"
 python scripts/check/02_generate.py --run my-run
 python scripts/check/04_hr.py --run my-run
 ```
@@ -54,12 +54,13 @@ of the last step; checkpoints keep a copy of every saved step.
 ### Samples
 
 A sample is one file in [config/samples/](config/samples/); copy
-[example.yaml](config/samples/example.yaml) to add one. It names folders of 2D uint8 label
+[real.yaml](config/samples/real.yaml) to add one; `anode` and `particles` train on
+simulated data ([Synthetic data](scripts/README.md#synthetic-data)). A sample names folders of 2D uint8 label
 images for the `xy`, `xz`, and `yz` planes (phases `0..K-1`, phase 0 pore), the crop
 size `sr_size` and its LR size `lr_size`, and single settings to change per stage under
 `tune`. Each field is described in [Sample fields](scripts/README.md#sample-fields); how
 to prepare side images is in [Side images](scripts/README.md#side-images).
-`python train.py example --show` prints every setting of both stages.
+`python train.py real --show` prints every setting of both stages.
 
 ## Web interface
 

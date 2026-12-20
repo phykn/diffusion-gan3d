@@ -1,7 +1,7 @@
 images:
-  xy: data/generated/anode/slices/0
-  xz: data/generated/anode/slices/1
-  yz: data/generated/anode/slices/2
+  xy: data/simul/anode/slices/0
+  xz: data/simul/anode/slices/1
+  yz: data/simul/anode/slices/2
 
 sr_size: 128
 lr_size: 64

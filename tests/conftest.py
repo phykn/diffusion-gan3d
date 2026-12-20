@@ -9,18 +9,18 @@ from src.export import build_denoiser, export_payload, write_export
 
 ROOT = Path(__file__).parents[1]
 TINY = Path(__file__).parent / "fixtures" / "tiny"
-TINY_EXAMPLE = TINY / "tiny_example.yaml"
+TINY_REAL = TINY / "tiny_real.yaml"
 
 
 @pytest.fixture(scope="session")
 def tiny_sample():
-    return TINY_EXAMPLE
+    return TINY_REAL
 
 
 @pytest.fixture(scope="session")
 def tiny_configs():
-    """LR and SR configs of the tiny example sample (crop 32, LR 16, SR x2)."""
-    return build_stage_configs(load_sample(TINY_EXAMPLE))
+    """LR and SR configs of the tiny real sample (crop 32, LR 16, SR x2)."""
+    return build_stage_configs(load_sample(TINY_REAL))
 
 
 @pytest.fixture(scope="session")
@@ -77,7 +77,7 @@ def tiny_anode(tmp_path_factory):
     config["output"] |= {"count": 2, "data_dir": str(root / "data")}
     config["geometry"]["size"] = 64
     generate(config)
-    sample = yaml.safe_load(TINY_EXAMPLE.read_text(encoding="utf-8"))
+    sample = yaml.safe_load(TINY_REAL.read_text(encoding="utf-8"))
     sample["images"] = {
         plane: str(root / "data" / "slices" / str(axis))
         for axis, plane in enumerate(("xy", "xz", "yz"))

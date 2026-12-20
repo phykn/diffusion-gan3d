@@ -11,7 +11,7 @@ __pycache__/
 .coverage
 htmlcov/
 
-/data/generated/
+/data/simul/
 /run/
 /checks/
 /temp/

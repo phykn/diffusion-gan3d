@@ -13,7 +13,7 @@ from src.export import VERSION, read_export
 
 ROOT = Path(__file__).parents[2]
 CHECK = ROOT / "scripts" / "check"
-IMAGE = ROOT / "tests" / "fixtures" / "tiny" / "example" / "sample.png"
+IMAGE = ROOT / "tests" / "fixtures" / "tiny" / "real" / "sample.png"
 # 04_hr report.json keys.
 HR_REPORT = {
     "sr_weights",

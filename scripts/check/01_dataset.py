@@ -48,7 +48,7 @@ def main(argv=None):
     )
     source.add_argument(
         "--sample",
-        default="example",
+        default="real",
         help="Name in config/samples/ or a sample YAML path (default: default).",
     )
     add_out_argument(parser)

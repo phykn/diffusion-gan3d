@@ -1,0 +1,7 @@
+images:
+  xy: data/real
+  xz: data/real
+  yz: data/real
+
+sr_size: 128
+lr_size: 64

@@ -41,21 +41,18 @@ new_run() {
 
 check_lr() {
   local name=$1 run=$2
+  step "Check LR generation" $PY scripts/check/02_generate.py --run "$run-lr"
   if [[ $name == anode ]]; then
-    step "Check LR generation (top half)" $PY scripts/check/02_generate.py --weight "$run-lr" --no-view
-    step "Check LR generation (bottom half)" $PY scripts/check/02_generate.py --weight "$run-lr" \
-      --height-origin 128 --no-view
-  else
-    step "Check LR generation" $PY scripts/check/02_generate.py --weight "$run-lr" --no-view
+    step "Check LR generation (deeper half)" $PY scripts/check/02_generate.py \
+      --run "$run-lr" --depth-origin 128
   fi
-  step "Check anchors" $PY scripts/check/03_anchor.py --weight "$run-lr" --no-view
-  if [[ $name == anode ]]; then
-    local -a real
-    real=(data/generated/anode/volumes/*.tiff)
-    step "Check particle tilt vs real (top half)" $PY scripts/check/05_tilt.py \
-      --weight "$run-lr" --real "${real[@]}" --real-stride 2
-    step "Check particle tilt vs real (bottom half)" $PY scripts/check/05_tilt.py \
-      --weight "$run-lr" --real "${real[@]}" --real-stride 2 --height-origin 128
+  step "Check anchors" $PY scripts/check/03_anchor.py --run "$run-lr"
+  # A simulated sample has real 3D volumes to compare tilts with.
+  local -a real
+  real=(data/simul/$name/volumes/*.tiff(N))
+  if (( $#real )); then
+    step "Check particle tilt vs real" $PY scripts/check/05_tilt.py \
+      --run "$run-lr" --real "${real[@]}" --real-stride 2
   fi
 }
 
@@ -74,10 +71,11 @@ launch_training() {
       --run-dir "$run" ${SR_STEPS:+--sr-steps=$SR_STEPS}
   else
     run=$(new_run "$name")
-    if [[ $name == anode && ! -d data/generated/anode/volumes ]]; then
-      step "Generate simulated anode data" $PY scripts/simul/run.py --config scripts/simul/anode.yaml
+    if [[ -f scripts/simul/$name.yaml && ! -d data/simul/$name/volumes ]]; then
+      step "Generate simulated $name data" $PY scripts/simul/run.py \
+        --config "scripts/simul/$name.yaml"
     fi
-    step "Check training crops" $PY scripts/check/01_dataset.py --sample "$sample" --no-view
+    step "Check training crops" $PY scripts/check/01_dataset.py --sample "$sample"
     local title="Train $run-lr"
     if [[ $mode == lr ]]; then
       stage_flag=(--lr-only)
@@ -92,7 +90,7 @@ launch_training() {
       finish 0 Done "LR model" "$run-lr" Checks checks/ Next "train_${name}_2nd.command"
     fi
   fi
-  step "Check SR generation" $PY scripts/check/04_hr.py --weight "$run-sr" --no-view
+  step "Check SR generation" $PY scripts/check/04_hr.py --run "$run-sr"
   if [[ $mode == sr ]]; then
     finish 0 Done "SR model" "$run-sr" Checks checks/
   fi

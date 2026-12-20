@@ -1,0 +1,7 @@
+images:
+  xy: data/simul/particles/slices/0
+  xz: data/simul/particles/slices/1
+  yz: data/simul/particles/slices/2
+
+sr_size: 128
+lr_size: 64
