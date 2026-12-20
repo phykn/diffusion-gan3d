@@ -1,7 +1,7 @@
 # Run and inspect
 
 Run from the project root. `--run` takes a training run: `run/NAME`, `NAME`, `NAME-lr`
-or `NAME-sr` all pick that run's stage the script needs; without `--run` the newest v4
+or `NAME-sr` all pick that run's stage the script needs; without `--run` the newest
 run in `run/` is used. Results go to a new folder under `checks/` (`--out DIR` picks the
 folder). Scripts only save files; `--view` opens a slice viewer and `--napari` a 3D one.
 
@@ -31,8 +31,9 @@ python scripts/check/03_anchor.py --run my-run --anchor data/real/sample.png --p
   boundary plane of `--plane xy|xz|yz`. A real `xz`/`yz` anchor puts the volume at the
   depth of its crop. Both compare the anchored sample with the same noise unanchored.
 - `--guidance` (`02–04`) is the DPS strength toward anchors and target fractions, 0 = off;
-  it and the overlap of `02` default to [config/generation.yaml](../config/generation.yaml). `02`
-  keeps its default overlap below half a patch. SR tiles at its training size with a
+  it and the overlap of `02` default to
+  [config/generation.yaml](../config/generation.yaml). `02` keeps its default overlap
+  below half a patch. SR tiles at its training size with a
   scale-aligned overlap. Anchor demos show controlled generation, not 3D accuracy.
 - `--depth-origin` and `--depth-extent` (`02–05`, source pixels) place the volume in
   the coating; the extent defaults to the training side-image height and is required
@@ -53,10 +54,10 @@ python scripts/check/03_anchor.py --run my-run --anchor data/real/sample.png --p
 
 ## Training options
 
-On macOS, `scripts/commands/train_real.command` (and `train_anode.command`,
-`train_particles.command` for the simulated samples, which generate their data first if
-it is missing) runs the README training steps on double-click in Finder; the `_1st`/`_2nd`
-variants split LR and SR. `STEPS=200 SR_STEPS=200 scripts/commands/train_real.command` makes a short trial.
+On macOS, `scripts/commands/train_<sample>.command` (`real`, `anode`, `particles`) runs
+the README training steps and checks on double-click in Finder, generating a simulated
+sample's data first if it is missing; the `_1st`/`_2nd` variants split LR and SR.
+`STEPS=200 SR_STEPS=200 scripts/commands/train_real.command` makes a short trial.
 `--resume` continues one interrupted stage ([Save and resume](#save-and-resume)).
 During the first `burn_in.steps` steps (LR 5000, SR 2500) a cosine curve moves the
 learning rates to `burn_in.lr_scale` (0.25) of `optim.*_lr`, Adam β2 from
@@ -84,8 +85,7 @@ A sample is one file in [config/samples/](../config/samples/); copy
 [real.yaml](../config/samples/real.yaml) to add one.
 
 - `images` maps `xy`, `xz`, and `yz` to folders of 2D uint8 label images (`.png`, `.tif`,
-  `.tiff`, `.bmp`, or `.pgm` directly inside) with one shared pixel size. The default
-  sample reads `data/`. Labels are phases `0..K-1`, and phase 0 is pore. `K` is the
+  `.tiff`, `.bmp`, or `.pgm` directly inside) with one shared pixel size. Labels are phases `0..K-1`, and phase 0 is pore. `K` is the
   largest label plus one, and every smaller label must appear, unless `num_phases` is
   set. At least one of `xz` and `yz` is required: side images carry the depth.
 - `sr_size` is the edge of each training crop in source pixels (enough to hold the
@@ -107,12 +107,12 @@ Depth (z) runs from the coating surface to the substrate. In every `xz` and `yz`
 - Hold one coating layer only, with its surface on the top row and the substrate side
   at the bottom. For a double-sided coating, flip the lower layer upside down and add
   it as another image.
-- The top row is z = 0. Each generated volume (LR and SR) and each critic on a side plane reads the depth
-  of its rows as a sine-cosine encoding (`model.generator.depth_frequencies` pairs),
-  from -1 at the top row to +1 at the bottom row of the image.
+- The top row is z = 0. Generated volumes (LR and SR) and the side-plane critics read
+  the depth of each row as a sine-cosine encoding (`model.generator.depth_frequencies`
+  pairs), from -1 at the top row to +1 at the bottom row of the image.
 - Images of one height let generation use it by default (`data.depth_extent`); with
-  several heights, give `depth_extent` at generation (`--depth-extent` in the checks). A volume deeper than the coating
-  keeps the depth of its nearest face beyond it.
+  several heights, give `depth_extent` at generation (`--depth-extent` in the checks).
+  A volume deeper than the coating keeps the depth of its nearest face beyond it.
 
 x and y are treated as statistically homogeneous: only depth enters the model.
 
@@ -182,12 +182,10 @@ downsampled output and the LR input.
 
 `python scripts/simul/run.py --config <file>` writes 3D TIFFs (`volumes/`), per-axis slice
 PNGs (`slices/0..2` for `xy`, `xz`, `yz`), and `simulation.yaml` (targets and measured
-fractions) to the config's `output.data_dir`, under `data/simul/` in the shipped
-configs. Its `volumes/` and `slices/0..2` must be empty or absent. A sample trains on the
-slices by pointing `images` at `<data_dir>/slices/0`, `1`, and `2`. The three samples
-are `real` (a real label image, `data/real/`) and the simulated `anode` and
-`particles`; each simulated sample has a config of the same name in `scripts/simul/`
-and data in `data/simul/<name>/`.
+fractions) to the config's `output.data_dir`; its `volumes/` and `slices/0..2` must be
+empty or absent. Each simulated sample shares one name across
+`scripts/simul/<name>.yaml`, `data/simul/<name>/` and `config/samples/<name>.yaml`, which
+points `images` at the slices.
 
 - Default `kind: particles` ([geometry.py](simul/src/geometry.py),
   [particles.yaml](simul/particles.yaml)): elongated phase 2 and spherical phase 1
@@ -196,8 +194,7 @@ and data in `data/simul/<name>/`.
 - `kind: anode` ([anode.py](simul/src/anode.py), [anode.yaml](simul/anode.yaml)):
   tilted graphite flakes (1) and silicon spheres (2) in pores (0). A `*_vf` list sets
   fractions at evenly spaced heights, enforced per slice. Each phase packs largest
-  particles first, so particles keep their drawn sizes. Order bias alone cannot
-  concentrate silicon once graphite fills the pores.
+  particles first, so particles keep their drawn sizes.
 
 ```bash
 python scripts/simul/run.py --config scripts/simul/anode.yaml
@@ -218,6 +215,6 @@ name keep separate volumes. `--reuse` recomputes the metrics from that cache.
 `--smoke` evaluates a few volumes for tests, and a smoke cache is never reused by a full
 evaluation. `make_figures.py --results DIR --out DIR` draws the figures from one folder
 holding all three results. `paper/assets/` holds the results the paper cites, made at the
-commit the paper pins; the scripts here read only v4 runs, so the published assets need a retrained run.
+commit the paper pins; the scripts here read only current runs.
 
 [Back to README](../README.md)

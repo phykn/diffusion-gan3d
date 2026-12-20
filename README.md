@@ -10,12 +10,11 @@ and build larger or higher-resolution volumes.
 | :---: | :---: |
 | <img src="paper/assets/01-training-data.png" alt="Labeled 2D microstructure with example training crops" width="360"> | <img src="paper/assets/sr-volume.png" alt="Generated 128-cubed HR microstructure with a cutaway view" width="320"> |
 
-The volume comes from the default-sample run in [the paper](paper/README.md); one voxel
-spans one source pixel.
-
-- **2D → 3D:** train from categorical sections in the `xy`, `xz`, and `yz` planes.
-- **Plane anchors:** steer generation toward known sections by posterior sampling.
-- **Larger outputs:** combine overlapping tiles; refine with a separate super-resolution model.
+- **2D → 3D:** train from label sections in the `xy`, `xz`, and `yz` planes; side images
+  give the depth in the coating.
+- **Guided generation:** follow known sections and target phase fractions by posterior
+  sampling.
+- **Any size:** blend overlapping tiles; a second model refines to the source resolution.
 
 ## Install
 
@@ -53,14 +52,12 @@ of the last step; checkpoints keep a copy of every saved step.
 
 ### Samples
 
-A sample is one file in [config/samples/](config/samples/); copy
-[real.yaml](config/samples/real.yaml) to add one; `anode` and `particles` train on
-simulated data ([Synthetic data](scripts/README.md#synthetic-data)). A sample names folders of 2D uint8 label
-images for the `xy`, `xz`, and `yz` planes (phases `0..K-1`, phase 0 pore), the crop
-size `sr_size` and its LR size `lr_size`, and single settings to change per stage under
-`tune`. Each field is described in [Sample fields](scripts/README.md#sample-fields); how
-to prepare side images is in [Side images](scripts/README.md#side-images).
-`python train.py real --show` prints every setting of both stages.
+A sample is one file in [config/samples/](config/samples/): `real` trains on a real label
+image, `anode` and `particles` on [simulated data](scripts/README.md#synthetic-data). Copy
+[real.yaml](config/samples/real.yaml) to add one. See
+[Sample fields](scripts/README.md#sample-fields) and
+[Side images](scripts/README.md#side-images); `python train.py real --show` prints every
+setting of both stages.
 
 ## Web interface
 
@@ -114,12 +111,10 @@ generation by posterior sampling (DPS); the model never trains on them:
   surface (default 0); rows beyond the coating keep the depth of its nearest face.
 
 Set the output with `blocks` or `shape`. Unset `guidance` and `overlap` come from
-[config/generation.yaml](config/generation.yaml). SR tiles at the training size (`tile_size` changes
-it). `generate_probs` and `refine_probs` return phase fractions; `estimate_memory` and
+[config/generation.yaml](config/generation.yaml). SR tiles at the training size
+(`tile_size` changes it). `generate_probs` and `refine_probs` return phase fractions; `estimate_memory` and
 `check_memory` check a request against free memory.
 
 Generated volumes are plausible samples, not measurements of an unknown 3D specimen.
-
-Train new weights for v4 exports and checkpoints.
 
 [MIT License](LICENSE)
