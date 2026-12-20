@@ -13,10 +13,11 @@ from scripts.simul.src.geometry import (
 PORE, GRAPHITE, SILICON = 0, 1, 2
 SHAPE_LIBRARY = 48
 FLAKE_WIDTH = (0.6, 1.0)  # in-plane minor/major ratio range of graphite flakes
-MAX_PASSES = 8
+MAX_PASSES = 16
 MIN_PASS_GAIN = 0.01  # stop once a pass adds under 1% of the target
 PROBE_BUDGET = 2_000_000  # probe points checked per vectorized batch
 COARSE_PROBE = 24  # points in the first, cheap overlap screen
+SEARCH_LIMIT = 200_000  # candidate centers tried per particle before skipping it
 
 
 def pack_anode(
@@ -40,7 +41,9 @@ def pack_anode(
     at evenly spaced heights from z=0 to z=size-1, linearly interpolated along
     z, the electrode thickness; a particle is accepted only while its center
     slice is below that slice's target.
-    Radii are lognormal with sigma size_spread. y/x wrap; z is packed with
+    Radii are lognormal with sigma size_spread. Each phase packs largest first,
+    then fills what is left with whatever fits, so the particles keep about
+    their drawn sizes instead of mostly the smallest. y/x wrap; z is packed with
     padding and cropped so neither face is a hard wall.
     """
     rng = np.random.default_rng() if rng is None else rng
@@ -222,7 +225,24 @@ def pack_phase(volume, placed, label, budget, shapes, periodic, rng):
     for center, radius in placed:
         prune(available, center, smallest + radius, periodic)
 
+    def place(center, offsets, radius):
+        positions = locate(offsets, center, extent, periodic)
+        indices = tuple(positions.T)
+        if volume[indices].any():
+            return  # the strided probe missed an occupied voxel
+        added = np.bincount(positions[:, 0], minlength=len(occupancy))
+        span = added > 0
+        # Over the layers it spans, a particle may overfill by at most half its
+        # own volume, so the profile is met on average rather than overshot.
+        if (occupancy + added - budget)[span].sum() > 0.5 * added.sum():
+            return
+        volume[indices] = label
+        placed.append((center, radius))
+        occupancy[:] += added
+        prune(available, center, smallest + radius, periodic)
+
     min_gain = MIN_PASS_GAIN * budget.sum()
+    largest_first = True
     for _ in range(MAX_PASSES):
         open_layers = occupancy < budget
         if not open_layers.any():
@@ -231,32 +251,68 @@ def pack_phase(volume, placed, label, budget, shapes, periodic, rng):
         candidates = rng.permutation(
             np.flatnonzero(available & open_layers[:, None, None])
         )
-        start = 0
-        while start < len(candidates):
-            offsets, radius = shapes[rng.integers(len(shapes))]
-            probe = offsets[::PROBE_STRIDE]
-            end = start + max(64, PROBE_BUDGET // len(probe))
-            batch = candidates[start:end]
-            start = end
-            centers = filter_centers(volume, available, occupancy, budget, batch, probe)
-            for center in centers:
-                # Previous acceptances in this batch can change both checks.
-                z = center[0]
-                if not available[tuple(center)] or occupancy[z] >= budget[z]:
-                    continue
-                positions = locate(offsets, center, extent, periodic)
-                indices = tuple(positions.T)
-                if volume[indices].any():
-                    continue
-                volume[indices] = label
-                placed.append((center, radius))
-                occupancy += np.bincount(positions[:, 0], minlength=len(occupancy))
-                prune(available, center, smallest + radius, periodic)
-        if occupancy.sum() - before < min_gain:
+        if not len(candidates):
             break
+        if largest_first:
+            # Drawing shapes at random and placing whichever fits keeps
+            # mostly the smallest ones, far under the drawn sizes.
+            for offsets, radius in draw_largest_first(shapes, budget - occupancy, rng):
+                if not (occupancy < budget).any():
+                    break
+                probe = offsets[::PROBE_STRIDE]
+                center = find_center(
+                    volume, available, occupancy, budget, candidates, probe, rng
+                )
+                if center is not None:
+                    place(center, offsets, radius)
+        else:
+            # Fill what the largest-first passes left with whatever fits.
+            start = 0
+            while start < len(candidates):
+                offsets, radius = shapes[rng.integers(len(shapes))]
+                probe = offsets[::PROBE_STRIDE]
+                end = start + max(64, PROBE_BUDGET // len(probe))
+                batch = candidates[start:end]
+                start = end
+                for center in filter_centers(
+                    volume, available, occupancy, budget, batch, probe
+                ):
+                    # Previous acceptances in this batch can change both checks.
+                    z = center[0]
+                    if available[tuple(center)] and occupancy[z] < budget[z]:
+                        place(center, offsets, radius)
+        if occupancy.sum() - before < min_gain:
+            if not largest_first:
+                break
+            largest_first = False
+
+
+def draw_largest_first(shapes, remaining, rng):
+    """Random shapes holding the remaining volume, largest first."""
+    total = np.clip(remaining, 0, None).sum()
+    drawn, volume = [], 0.0
+    while volume < total:
+        shape = shapes[rng.integers(len(shapes))]
+        drawn.append(shape)
+        volume += len(shape[0])
+    return sorted(drawn, key=lambda shape: -len(shape[0]))
+
+
+def find_center(volume, available, occupancy, budget, candidates, probe, rng):
+    """The first free center for probe from a random point of candidates,
+    checking at most SEARCH_LIMIT of them; None when none fits."""
+    begin = int(rng.integers(len(candidates)))
+    batch_size = max(64, PROBE_BUDGET // len(probe))
+    for start in range(begin, begin + min(SEARCH_LIMIT, len(candidates)), batch_size):
+        batch = np.take(candidates, np.arange(start, start + batch_size), mode="wrap")
+        centers = filter_centers(volume, available, occupancy, budget, batch, probe)
+        if len(centers):
+            return centers[0]
+    return None
 
 
 def filter_centers(volume, available, occupancy, budget, batch, probe):
+    """Centers of batch whose probe points are all free, in batch order."""
     centers = np.stack(np.unravel_index(batch, volume.shape), axis=1)
     z = centers[:, 0]
     viable = centers[available.flat[batch] & (occupancy[z] < budget[z])]

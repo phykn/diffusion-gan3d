@@ -191,7 +191,8 @@ slices by pointing `images` at `<data_dir>/slices/0`, `1`, and `2`, as
   `radius_gradient` varies with height.
 - `kind: anode` ([anode.py](simul/src/anode.py), [config_anode.yaml](simul/config_anode.yaml)):
   tilted graphite flakes (1) and silicon spheres (2) in pores (0). A `*_vf` list sets
-  fractions at evenly spaced heights, enforced per slice. Order bias alone cannot
+  fractions at evenly spaced heights, enforced per slice. Each phase packs largest
+  particles first, so particles keep their drawn sizes. Order bias alone cannot
   concentrate silicon once graphite fills the pores.
 
 ```bash

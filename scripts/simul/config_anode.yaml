@@ -10,7 +10,7 @@ geometry:
   graphite_aspect: 0.3
   graphite_tilt: 15
   graphite_vf: [0.45, 0.45, 0.42, 0.34, 0.22]
-  silicon_radius: 7
-  silicon_vf: [0.0, 0.0, 0.03, 0.12, 0.30]
+  silicon_radius: 10
+  silicon_vf: [0.0, 0.0, 0.03, 0.10, 0.20]
   size_spread: 0.2
   min_section: 20
