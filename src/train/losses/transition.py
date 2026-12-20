@@ -3,109 +3,67 @@ import torch
 from src.axes import PLANE_DIRECTIONS, PLANES
 from src.stats.pairs import section_pairs
 
+# Rows of generated sections matched at once; bounds the matching memory.
+MATCH_CHUNK = 128
 
-def real_transition_loss(real, fake, max_gap, real_heights, fake_heights, rotations):
-    """Match observed in-plane transitions at equal LR-grid separations.
 
-    Height-conditioned samples compare row statistics over overlapping normalized
-    height intervals. No observations are inferred for a plane's normal axis.
+def real_transition_loss(real, fake, max_gap, real_depths, fake_depths):
+    """Match the phase-pair tables of real and generated sections at equal
+    in-plane separations, per direction and gap.
+
+    real, fake: {axis: [B, K, rows, columns]} sections. Side planes (their
+    rows are z) carry depths {axis: [B, rows]} and are compared row by row
+    against the real rows at overlapping depths; xy sections over all rows.
     """
     zero = next(iter(fake.values())).sum(dtype=torch.float32) * 0.0
     groups = {}
-    height_enabled = fake_heights is not None
-    statistics = transition_statistics(
-        real, max_gap, real_heights if height_enabled else None, rotations
-    )
     with torch.autocast(device_type=zero.device.type, enabled=False):
         for axis, generated in fake.items():
-            if axis not in real or not len(generated):
-                continue
             observed = real[axis].detach()
-            if height_enabled and (
-                axis not in real_heights
-                or axis not in fake_heights
-                or min(observed.shape[-2], generated.shape[-2]) < 2
-            ):
-                continue
             for dim, direction in enumerate(PLANE_DIRECTIONS[PLANES[axis]], 2):
                 limit = min(max_gap + 1, observed.shape[dim], generated.shape[dim])
                 for gap in range(1, limit):
-                    target = statistics[axis, dim, gap]
+                    with torch.no_grad():
+                        target = section_pairs(observed, dim, gap)
                     predicted = section_pairs(generated, dim, gap)
-                    if height_enabled:
-                        error, count = match_height(
+                    if axis in fake_depths:
+                        error, count = match_depth(
                             target,
                             predicted,
-                            real_heights[axis],
-                            fake_heights[axis],
+                            real_depths[axis],
+                            fake_depths[axis],
                             dim,
                             gap,
                         )
                     else:
-                        error = (
-                            0.5
-                            * (target.mean((0, 1)) - predicted.mean((0, 1))).abs().sum()
-                        )
+                        difference = target.mean((0, 1)) - predicted.mean((0, 1))
+                        error = 0.5 * difference.abs().sum()
                         count = error.new_ones(())
                     groups.setdefault((direction, gap), []).append((error, count))
-        losses, active = [], []
-        diagnostics = {}
+        losses, diagnostics = [], {}
         for (direction, gap), values in groups.items():
             errors = torch.stack([error for error, _ in values])
             counts = torch.stack([count for _, count in values])
             valid = counts > 0
             loss = (errors * valid).sum() / valid.sum().clamp_min(1)
             losses.append(loss)
-            active.append(valid.any())
             key = f"real_transition/{direction}/gap{gap}"
             diagnostics[key] = loss.detach()
-            diagnostics[f"{key}/matches"] = counts.sum().detach()
         if not losses:
             return zero, diagnostics
-        valid = torch.stack(active)
-        total = (torch.stack(losses) * valid).sum() / valid.sum().clamp_min(1)
-        return total, diagnostics
+        return torch.stack(losses).mean(), diagnostics
 
 
-@torch.no_grad()
-def transition_statistics(real, max_gap, heights, rotations):
-    """Observed row-wise tables, keeping separate crops and directions."""
-    statistics = {}
-    for axis, images in real.items():
-        if not len(images) or (
-            heights is not None and (axis not in heights or images.shape[-2] < 2)
-        ):
-            continue
-        images = images.detach()
-        pooled = {}
-        with torch.autocast(device_type=images.device.type, enabled=False):
-            for dim in (2, 3):
-                for gap in range(1, min(max_gap + 1, images.shape[dim])):
-                    if heights is None and axis in rotations:
-                        if gap not in pooled:
-                            pooled[gap] = torch.cat(
-                                [
-                                    section_pairs(image, 2, gap)
-                                    for image in (images, images.transpose(2, 3))
-                                    if gap < image.shape[2]
-                                ],
-                                1,
-                            )
-                        statistics[axis, dim, gap] = pooled[gap]
-                        continue
-                    statistics[axis, dim, gap] = section_pairs(images, dim, gap)
-    return statistics
-
-
-def match_height(real, fake, real_height, fake_height, dim, gap):
+def match_depth(real, fake, real_depth, fake_depth, dim, gap):
+    """Mean half-L1 distance of each generated row's table from the real
+    tables, weighted by how much their depth intervals overlap."""
     real = real.flatten(0, 1)
     fake = fake.flatten(0, 1)
-    real_low, real_high = height_intervals(real_height, dim, gap)
-    fake_low, fake_high = height_intervals(fake_height, dim, gap)
+    real_low, real_high = depth_intervals(real_depth, dim, gap)
+    fake_low, fake_high = depth_intervals(fake_depth, dim, gap)
     errors, counts = [], []
-    # Bound row matching memory independently of the number of sampled slices.
-    for start in range(0, len(fake), 128):
-        stop = start + 128
+    for start in range(0, len(fake), MATCH_CHUNK):
+        stop = start + MATCH_CHUNK
         overlap = (
             torch.minimum(fake_high[start:stop, None], real_high[None])
             - torch.maximum(fake_low[start:stop, None], real_low[None])
@@ -121,8 +79,10 @@ def match_height(real, fake, real_height, fake_height, dim, gap):
     return torch.stack(errors).sum() / count.clamp_min(1), count
 
 
-def height_intervals(height, dim, gap):
-    rows = height[:, 0, :, 0].float()
+def depth_intervals(depth, dim, gap):
+    """The depth span of each pair-table row: [B * rows] lows and highs.
+    Pairs along z (dim 2) sit between their two rows."""
+    rows = depth.float()
     width = (rows[:, 1:] - rows[:, :-1]).mean(1, keepdim=True)
     centers = (rows[:, :-gap] + rows[:, gap:]) * 0.5 if dim == 2 else rows
     return (centers - width * 0.5).flatten(), (centers + width * 0.5).flatten()

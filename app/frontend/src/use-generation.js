@@ -1,6 +1,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { generateVolume, getHealth, prepareImage } from './api.js'
-import { normalizeBlocks, normalizeSeed } from './input-state.js'
+import {
+  anchorPlacement, normalizeAt, normalizeBlocks, normalizeSeed, parseFractions, parseProfile,
+} from './input-state.js'
 
 function retryAfter(delay, signal) {
   if (signal.aborted) return Promise.resolve()
@@ -15,6 +17,12 @@ function retryAfter(delay, signal) {
   })
 }
 
+export function phaseFractions(values, numPhases) {
+  const counts = new Array(numPhases).fill(0)
+  for (const label of values) if (label < numPhases) counts[label]++
+  return counts.map(count => count / values.length)
+}
+
 export function useGeneration(cropEditor) {
   const file = ref(null)
   const cropReady = ref(false)
@@ -22,9 +30,16 @@ export function useGeneration(cropEditor) {
   const healthError = ref('')
   const seed = ref(0)
   const blocks = ref([1, 1, 1])
-  const axis = ref(0)
-  const heightOrigin = ref(0)
-  const heightExtent = ref(null)
+  const plane = ref('xy')
+  const at = ref(0)
+  const depthOrigin = ref(0)
+  const depthExtent = ref(null)
+  // 'none', 'volume' (fractions of the whole volume) or 'profile' (over depth).
+  const target = ref('none')
+  const fractions = ref([])
+  const profileText = ref('')
+  const interpolation = ref('linear')
+  const guidance = ref(1)
   const measureTortuosity = ref(true)
   const busy = ref(false)
   const result = ref(null)
@@ -40,8 +55,9 @@ export function useGeneration(cropEditor) {
         const model = await getHealth(signal)
         if (signal.aborted) return
         health.value = model
-        axis.value = model.height_enabled ? 1 : 0
-        heightExtent.value = model.height_extent ?? null
+        depthExtent.value = model.depth_extent ?? null
+        guidance.value = model.guidance
+        fractions.value = Array.from({ length: model.num_phases }, () => 1 / model.num_phases)
         healthError.value = ''
         return
       } catch (reason) {
@@ -66,24 +82,39 @@ export function useGeneration(cropEditor) {
     file.value = selected
   }
 
+  function targetsFor(model) {
+    if (target.value === 'volume') return { fractions: parseFractions(fractions.value, model.num_phases) }
+    if (target.value === 'profile') {
+      return { profile: { interpolation: interpolation.value, points: parseProfile(profileText.value, model.num_phases) } }
+    }
+    return {}
+  }
+
   function optionsFor(crop) {
     const model = health.value
-    const options = {
-      axis: axis.value,
+    const blockCounts = normalizeBlocks(blocks.value, model.max_axis_blocks)
+    // A side crop sits at its own source rows, so it sets the depth itself.
+    const [origin, extent] = plane.value === 'xy'
+      ? [depthOrigin.value, depthExtent.value]
+      : [crop.cropOrigin[0], crop.sourceShape[0]]
+    if (!Number.isFinite(origin) || !(Number.isFinite(extent) && extent > 0)) {
+      throw new Error('Enter a depth origin and a positive coating depth extent in source pixels.')
+    }
+    if (!(Number.isFinite(guidance.value) && guidance.value >= 0)) {
+      throw new Error('Guidance must be a non-negative number.')
+    }
+    return {
+      plane: plane.value,
+      at: normalizeAt(at.value, plane.value, blockCounts, model),
+      position: anchorPlacement(plane.value, blockCounts, model),
       seed: normalizeSeed(seed.value),
-      blocks: normalizeBlocks(blocks.value, model.max_axis_blocks),
+      blocks: blockCounts,
+      depthOrigin: origin,
+      depthExtent: extent,
+      guidance: guidance.value,
       tortuosity: measureTortuosity.value,
+      ...targetsFor(model),
     }
-    if (model.height_enabled) {
-      const [origin, extent] = axis.value === 0
-        ? [heightOrigin.value, heightExtent.value]
-        : [crop.cropOrigin[0], crop.sourceShape[0]]
-      if (!(Number.isFinite(origin) && origin >= 0 && Number.isFinite(extent) && extent > 0)) {
-        throw new Error('Enter a non-negative Z origin and a positive full Z extent in source pixels.')
-      }
-      Object.assign(options, { heightOrigin: origin, heightExtent: extent })
-    }
-    return options
   }
 
   async function generate() {
@@ -103,9 +134,7 @@ export function useGeneration(cropEditor) {
       if (!current()) return
       const volume = await generateVolume({ ...options, image }, signal)
       if (!current()) return
-      let pores = 0
-      for (const label of volume.values) if (label === health.value.pore_phase) pores++
-      result.value = { ...volume, porosity: pores / volume.values.length }
+      result.value = { ...volume, fractions: phaseFractions(volume.values, health.value.num_phases) }
     } catch (reason) {
       if (current()) error.value = reason instanceof Error ? reason.message : String(reason)
     } finally {
@@ -113,7 +142,8 @@ export function useGeneration(cropEditor) {
     }
   }
 
-  watch([seed, axis, heightOrigin, heightExtent, blocks], invalidateResult, {
+  const inputs = [seed, plane, at, depthOrigin, depthExtent, blocks, target, fractions, profileText, interpolation, guidance]
+  watch(inputs, invalidateResult, {
     deep: true,
     flush: 'sync',
   })
@@ -121,7 +151,7 @@ export function useGeneration(cropEditor) {
   onBeforeUnmount(() => lifetime.abort())
 
   return {
-    file, cropReady, health, healthError, seed, blocks, axis, heightOrigin, heightExtent,
-    measureTortuosity, busy, result, error, ready, selectFile, invalidateResult, generate,
+    file, cropReady, health, healthError, seed, blocks, plane, at, depthOrigin, depthExtent,
+    target, fractions, profileText, interpolation, guidance, measureTortuosity, busy, result, error, ready, selectFile, invalidateResult, generate,
   }
 }

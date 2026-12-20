@@ -7,12 +7,12 @@ class BurnInValues:
     generator_lr: float
     critic_lr: float
     betas: tuple[float, float]
-    regularization_scale: float
+    penalty_scale: float
     ema_decay: float
 
 
 def burn_in_values(config, step):
-    """Cosine-move lr, Adam beta2, R1/R2 scale and EMA half-life from start to
+    """Cosine-move lr, Adam beta2, gradient penalty scale and EMA half-life from start to
     end over burn_in.steps (Huang et al., The GAN is dead; long live the GAN!,
     2024, Appendix D): early large steps need a low beta2, and a slower critic
     later lets the generator keep the structure.
@@ -39,6 +39,6 @@ def burn_in_values(config, step):
         generator_lr=optim.generator_lr * lr_scale,
         critic_lr=optim.critic_lr * lr_scale,
         betas=(beta1, move(beta2, burn_in.beta2)),
-        regularization_scale=move(1.0, burn_in.regularization_scale),
+        penalty_scale=move(1.0, burn_in.penalty_scale),
         ema_decay=0.5 ** (1.0 / half_life) if half_life > 0 else 0.0,
     )

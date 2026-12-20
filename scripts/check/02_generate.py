@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.check.common import (
     add_generation_arguments,
     format_phases,
-    generation_options,
     non_negative_int,
     positive_int,
     prepare_check,
@@ -43,18 +42,19 @@ def main(argv=None):
         help="Voxels each block shares with its neighbor "
         "(default: config/gen.yaml, below half a patch).",
     )
-    parser.add_argument(
-        "--margin",
-        type=non_negative_int,
-        help="Voxels generated and discarded on every outer face, on z only within "
-        "the source height (default: the model's).",
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument(
+        "--fractions",
+        nargs="+",
+        type=float,
+        metavar="F",
+        help="Target phase fractions of the volume, one per phase, summing to 1.",
     )
-    parser.add_argument(
-        "--vf-profile",
+    target.add_argument(
+        "--profile",
         type=Path,
-        help="YAML/JSON file with a z vf_profile (axis, points, interpolation), or "
-        "an anode simulation config for its target depth fractions "
-        "(default: the training depth profile of a profile-conditioned model).",
+        help="YAML file with target fractions over depth (interpolation, points), "
+        "or an anode simulation config for its depth fractions.",
     )
     add_generation_arguments(parser)
     check_generation(parser.parse_args(argv))
@@ -65,26 +65,23 @@ def check_generation(args):
     settings = prepare_check(args, __file__)
     api = LowResolutionAPI(args.weight, args.device)
     if args.overlap is None:
-        args.overlap = min(settings.overlap, (api.input_size - 1) // 2)
+        args.overlap = min(settings.overlap, (api.lr_size - 1) // 2)
     blocks = tuple(args.blocks)
-    options = generation_options(args) | {
+    options = {
         "blocks": blocks,
         "overlap": args.overlap,
-        "margin": args.margin,
         "seed": args.seed,
+        "guidance": args.guidance,
+        "fractions": args.fractions,
     }
-    if args.vf_profile is not None:
-        options["vf_profile"] = load_vf_profile(args.vf_profile)
-    height = {
-        key: options[key]
-        for key in ("height_origin", "height_extent")
-        if key in options
-    }
-    plan = api.plan(blocks=blocks, overlap=args.overlap, margin=args.margin, **height)
+    if args.profile is not None:
+        options["profile"] = load_profile(args.profile)
+    plan = api.plan(blocks=blocks, overlap=args.overlap)
     field(
         "Plan",
         f"{' × '.join(map(str, plan.tiles_per_axis))} tiles ({plan.tile_count} total), "
-        f"overlap {plan.overlap}, margin {plan.margin}, {api.device}",
+        f"overlap {plan.overlap}, margin {plan.margin}, guidance "
+        f"{args.guidance:g}, {api.device}",
     )
     field("Output", " × ".join(map(str, plan.output_shape)))
     status("Generating")
@@ -94,6 +91,8 @@ def check_generation(args):
     save_results(volume, args, api.num_phases)
     section("Quality")
     metric("Phase VF", format_phases(phase_fractions(volume, api.num_phases)))
+    if args.fractions is not None:
+        metric("Target VF", format_phases(args.fractions))
     if plan.tile_count > 1:
         quality = measure_seams(volume, plan.output_seams, plan.overlap, api.num_phases)
         metric("Seam TV", format_axes(quality.transition_tv))
@@ -107,7 +106,7 @@ def check_generation(args):
     show(volume, args, api.num_phases, "EMA model")
 
 
-def load_vf_profile(path):
+def load_profile(path):
     spec = load_yaml(path)
     if spec.get("geometry", {}).get("kind") == "anode":
         return depth_profile(spec["geometry"])

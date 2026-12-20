@@ -20,16 +20,11 @@ class Predictor:
         self.latent_channels = config.model.generator.latent_channels
         self.amp = gpu_amp(config.train.mixed_precision, device)
 
-    def __call__(self, noisy, time, latent, guidance, **conditions):
-        conditions = {
-            name: value for name, value in conditions.items() if value is not None
-        }
+    def __call__(self, noisy, time, latent, **inputs):
         with torch.autocast(
             device_type=self.device.type, dtype=torch.float16, enabled=self.amp
         ):
-            logits = self.model.predict_guided_logits(
-                noisy, time, latent, guidance, **conditions
-            )
+            logits = self.model.predict_logits(noisy, time, latent, **inputs)
         return Denoiser3D.decode(logits.float())
 
 
@@ -78,6 +73,9 @@ class _BlendSlab:
 
 
 class TileSampler:
+    """Reverse diffusion of a whole tile plan: every step predicts each tile,
+    blends the overlaps (MultiDiffusion) and steps the shared state."""
+
     def __init__(self, predictor):
         self.predictor = predictor
 
@@ -87,8 +85,7 @@ class TileSampler:
         plan,
         *,
         seed,
-        conditions,
-        guidance=1.0,
+        inputs,
         guide=None,
         probabilities=False,
         storage="cpu",
@@ -125,18 +122,16 @@ class TileSampler:
                 layer_start = 0
                 for index, tile in enumerate(tiles):
                     noisy = state[(*BATCH_AND_CHANNELS, *tile.source)].to(device)
-                    tile_conditions = conditions(tile)
+                    tile_inputs = inputs(tile)
                     tile_guide = None
                     if guide is not None and not is_last_step:
-                        tile_guide = guide(index, tile)
+                        tile_guide = guide(index, tile, transition)
                     guide_step = None
                     if tile_guide is None:
-                        prediction = predictor(
-                            noisy, time, latent, guidance, **tile_conditions
-                        )
+                        prediction = predictor(noisy, time, latent, **tile_inputs)
                     else:
                         prediction, guide_step = tile_guide(
-                            predictor, noisy, time, latent, guidance, tile_conditions
+                            predictor, noisy, time, latent, tile_inputs
                         )
                     window_key = (tile.shape, tile.blend_widths)
                     if window_key not in windows:

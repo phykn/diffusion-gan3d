@@ -2,23 +2,15 @@ import pytest
 import torch
 
 import src.api
-import src.sampling.conditions
 from src.api import LowResolutionAPI, SuperResolutionAPI
-from src.data.height import build_heights
-from src.data.profile import integrate_profile, validate_profile
-from src.sampling.conditions import LRConditions
+from src.data.depth import encode_depth
+from src.sampling.guidance import FractionTarget
+from src.sampling.inputs import TileInputs
 
 
 @pytest.fixture(scope="module")
 def tiny_api(tiny_configs, random_export):
     return LowResolutionAPI(random_export(tiny_configs["lr"], "tiny_lr"), "cpu")
-
-
-@pytest.fixture(scope="module")
-def height_api(tiny_height_configs, random_export):
-    config = tiny_height_configs["lr"]
-    assert config.conditioning.height_enabled and config.profile_enabled
-    return LowResolutionAPI(random_export(config, "height_lr"), "cpu")
 
 
 def test_scalar_and_tuple_shape_give_the_same_volume(tiny_api):
@@ -29,8 +21,7 @@ def test_scalar_and_tuple_shape_give_the_same_volume(tiny_api):
 
 
 def test_blocks_give_the_tiled_size(tiny_api):
-    # The default overlap is half the tiny patch; blocks need less.
-    patch, overlap = tiny_api.input_size, 4
+    patch, overlap = tiny_api.lr_size, 4
     edge = patch + (2 - 1) * (patch - 2 * overlap)
     volume = tiny_api.generate(blocks=(2, 2, 2), overlap=overlap, seed=0)
     assert volume.shape == (edge,) * 3
@@ -40,95 +31,74 @@ def test_blocks_give_the_tiled_size(tiny_api):
         tiny_api.generate(blocks=(2, 2, 2), overlap=patch // 2, seed=0)
 
 
-def test_each_z_tile_gets_the_height_and_profile_of_its_depth(height_api, monkeypatch):
+def test_each_z_tile_gets_the_depth_of_its_rows(tiny_api, monkeypatch):
     calls = []
 
-    class Recorded(LRConditions):
+    class Recorded(TileInputs):
         def __call__(self, tile):
             result = super().__call__(tile)
             calls.append((tile, result))
             return result
 
-    monkeypatch.setattr(src.api, "LRConditions", Recorded)
-    # A source taller than the training images keeps both z margins whole.
+    monkeypatch.setattr(src.api, "TileInputs", Recorded)
     origin, extent = 20.0, 200.0
-    blocks = {"blocks": (2, 1, 1), "overlap": 4, "height_extent": extent}
-    height_api.generate(seed=0, height_origin=origin, **blocks)
-    plan = height_api.plan(height_origin=origin, **blocks)
-    depth = plan.output_shape[0]
-    config = height_api.config
-    spacing = config.data.crop_size / config.patch_size
-    whole_height = build_heights((depth, 1, 1), origin, spacing, extent, None)[
-        0, 0, :, 0, 0
-    ]
-    spec = config.data.depth_profile
-    knots, values = validate_profile(spec, height_api.num_phases)
-    whole_profile = integrate_profile(
-        knots, values, spec["interpolation"], depth, origin, spacing, extent, None
-    )[0]
+    options = {"blocks": (2, 1, 1), "overlap": 4}
+    tiny_api.generate(seed=0, depth_origin=origin, depth_extent=extent, **options)
+    plan = tiny_api.plan(**options)
+    spacing = tiny_api.pixels_per_voxel
+    frequencies = tiny_api.config.model.generator.depth_frequencies
     starts = sorted({tile.source[0].start for tile, _ in calls})
     assert len(starts) == 2
-    second = next(item for item in calls if item[0].source[0].start == starts[1])
-    tile, result = second
-    # Output cells this tile owns, in output and in tile coordinates.
-    top = plan.offsets[0]
-    first = max(tile.target[0].start, top)
-    last = min(tile.target[0].stop, top + depth)
-    output = slice(first - top, last - top)
-    local = slice(first - tile.source[0].start, last - tile.source[0].start)
-    assert output.stop > output.start
-    torch.testing.assert_close(
-        result["height"][0, 0, local, 0, 0], whole_height[output]
-    )
-    torch.testing.assert_close(
-        result["profile"][0, :, local], whole_profile[:, output], atol=1e-5, rtol=0
-    )
-    torch.testing.assert_close(result["vf"], result["profile"].mean(-1))
+    for tile, result in calls:
+        rows = torch.arange(tile.source[0].start, tile.source[0].stop) - plan.margin
+        source = origin + (rows + 0.5) * spacing
+        depths = (2 * source / extent - 1).clamp(-1, 1)
+        expected = encode_depth(depths[None], frequencies)
+        torch.testing.assert_close(result["depth"], expected)
 
 
-def test_full_depth_sees_only_heights_inside_the_source(
-    tiny_height_configs, random_export, height_api, monkeypatch
-):
-    # Training crops lie inside the image, so their heights never reach -1 or 1;
-    # generation must not feed the clamped heights of cells past a z face.
-    seen = []
-
-    def record(*args):
-        heights = build_heights(*args)
-        seen.append(heights)
-        return heights
-
-    monkeypatch.setattr(src.sampling.conditions, "build_heights", record)
-    config = height_api.config
-    extent = config.data.height_extent
-    depth = round(extent * config.patch_size / config.data.crop_size)
-    low = height_api.generate_probs(
-        shape=(depth, 16, 16), seed=0, height_origin=0.0, overlap=4
-    )
-    sr_config = tiny_height_configs["sr"]
-    sr = SuperResolutionAPI(random_export(sr_config, "height_sr", lr=config), "cpu")
-    sr.refine(low, seed=0, height_origin=0.0)
-    values = torch.cat([heights.flatten() for heights in seen])
-    assert values.abs().max() < 1
+def test_depth_beyond_the_coating_is_held_at_its_face(tiny_api):
+    # A volume deeper than the coating is allowed: its rows clamp to +1.
+    extent = tiny_api.config.data.depth_extent
+    depth = round(extent / tiny_api.pixels_per_voxel) + 8
+    tiny_api.generate(shape=(depth, 16, 16), seed=0, overlap=4)
+    tiny_api.generate(seed=0, depth_origin=extent - 1)
 
 
-def test_a_height_outside_the_source_is_rejected(height_api):
-    extent = height_api.config.data.height_extent
-    with pytest.raises(ValueError, match="outside the source image height"):
-        height_api.generate(seed=0, height_origin=extent - 1)
-    with pytest.raises(ValueError, match="outside the source image height"):
-        height_api.generate(seed=0, height_origin=-1)
+def test_fraction_targets_are_validated(tiny_api):
+    with pytest.raises(ValueError, match="2 entries"):
+        tiny_api.generate(seed=0, fractions=[1.0])
+    with pytest.raises(ValueError, match="sum to 1"):
+        tiny_api.generate(seed=0, fractions=[0.5, 0.6])
+    with pytest.raises(ValueError, match="not both"):
+        tiny_api.generate(
+            seed=0, fractions=[0.5, 0.5], profile={"points": [[0, [0.5, 0.5]]]}
+        )
+    with pytest.raises(ValueError, match="increase"):
+        tiny_api.generate(
+            seed=0, profile={"points": [[0.5, [0.5, 0.5]], [0.2, [0.5, 0.5]]]}
+        )
 
 
-@pytest.mark.parametrize("height", [{"height_origin": 4.0}, {"height_extent": 64.0}])
-def test_a_height_without_a_height_model_is_rejected(tiny_api, height):
-    with pytest.raises(ValueError, match="require a height-conditioned model"):
-        tiny_api.generate(seed=0, **height)
+def test_profile_rows_interpolate_over_depth():
+    profile = {"points": [[0.0, [1.0, 0.0]], [1.0, [0.0, 1.0]]]}
+    target = FractionTarget(2, profile=profile)
+    depths = torch.tensor([-1.0, 0.0, 1.0, 2.0])
+    expected = torch.tensor([[1.0, 0.5, 0.0, 0.0], [0.0, 0.5, 1.0, 1.0]])
+    torch.testing.assert_close(target.rows(depths), expected)
+    constant = FractionTarget(2, profile=profile | {"interpolation": "constant"})
+    torch.testing.assert_close(constant.rows(depths)[0], torch.tensor([1.0, 1, 0, 0]))
+
+
+def test_fraction_guidance_moves_the_volume(tiny_api):
+    plain = tiny_api.generate_probs(shape=16, seed=0)
+    pulled = tiny_api.generate_probs(shape=16, seed=0, fractions=[0.9, 0.1])
+    assert pulled[0].mean() > plain[0].mean()
 
 
 def test_an_output_smaller_than_the_patch_is_rejected(tiny_api):
     with pytest.raises(ValueError, match="at least the patch"):
-        tiny_api.generate(shape=tiny_api.input_size - 1, seed=0)
+        tiny_api.generate(shape=tiny_api.lr_size - 1, seed=0)
 
 
 def test_blocks_and_shape_together_are_rejected(tiny_api):
@@ -146,6 +116,15 @@ def test_generate_labels_and_fractions(tiny_lr_run):
     torch.testing.assert_close(probs.sum(0), torch.ones(16, 16, 16))
     with pytest.raises(ValueError, match="storage"):
         api.generate(storage="disk")
-    with pytest.raises(ValueError, match="original crop"):
-        api.prepare_image(torch.zeros(16, 16, dtype=torch.long))
-    assert api.prepare_image(torch.zeros(32, 32, dtype=torch.long)).shape == (2, 16, 16)
+    with pytest.raises(ValueError, match="multiples of 2"):
+        api.prepare_image(torch.zeros(15, 16, dtype=torch.long))
+    assert api.prepare_image(torch.zeros(32, 24, dtype=torch.long)).shape == (2, 16, 12)
+
+
+def test_sr_tiles_at_the_training_size(tiny_configs, random_export):
+    lr, sr = tiny_configs["lr"], tiny_configs["sr"]
+    api = SuperResolutionAPI(random_export(sr, "tiny_sr", lr=lr), "cpu")
+    low = torch.randint(2, (24, 24, 24), dtype=torch.uint8)
+    plan = api.plan(low.shape)
+    assert plan.tile_count > 1
+    assert api.refine(low, seed=0).shape == (48, 48, 48)

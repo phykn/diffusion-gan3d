@@ -1,20 +1,13 @@
 # Tiny default sample for tests: a 64 x 64 piece of data/sample.png,
 # crop 32 -> LR 16 -> SR x2, with small networks, two diffusion steps and one
-# training step that takes every lazy (R1/R2, diagnostic) path.
+# training step that saves, exports and scores.
 images:
   xy: tests/fixtures/tiny/default
   xz: tests/fixtures/tiny/default
   yz: tests/fixtures/tiny/default
 
-resolution:
-  crop_size: 32
-  lo_res_size: 16
-  sr_scale: 2
-
-structure:
-  isotropic: true
-  depth_gradient: false
-  mirror_symmetric: true
+sr_size: 32
+lr_size: 16
 
 tune:
   lr:
@@ -26,11 +19,10 @@ tune:
       total_steps: 1
       real_batch_size: 2
       slice_pairs_per_plane: 2
-      weights_every_steps: 1
-      archive_every_steps: 1
+      export_every_steps: 1
+      checkpoint_every_steps: 1
       structure_every_steps: 1
-    loss: {r1_every_steps: 1}
-    selection: {samples: 1}
+      evaluation_volumes: 1
   sr:
     model:
       generator: {channels: [8, 16, 32, 32], embedding_channels: 32, latent_channels: 16}
@@ -41,8 +33,7 @@ tune:
       total_steps: 1
       real_batch_size: 2
       slice_pairs_per_plane: 2
-      weights_every_steps: 1
-      archive_every_steps: 1
+      export_every_steps: 1
+      checkpoint_every_steps: 1
       structure_every_steps: 1
-    loss: {r1_every_steps: 1}
-    selection: {samples: 1}
+      evaluation_volumes: 1

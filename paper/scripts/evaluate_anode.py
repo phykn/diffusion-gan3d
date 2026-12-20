@@ -23,9 +23,10 @@ from paper.scripts.common import (
 from paper.scripts.evaluate_sr import lr_agreement, upsample_linear, upsample_nearest
 from src.api import SuperResolutionAPI
 from src.axes import AXIS_NAMES, PLANES
-from src.config.io import load_yaml, resolve_path, shorten_path
+from src.config.io import resolve_path, shorten_path
 from src.data.phases import encode_phases
 from src.data.resize import downsample
+from src.export import read_export
 from src.stats.sections import compare_sections, label_sections, section_statistics
 from src.stats.volume import (
     component_slopes,
@@ -34,12 +35,13 @@ from src.stats.volume import (
     tortuosity,
 )
 from src.storage import load_volume
-from src.train.selection import pick_sections
+from src.train.evaluation import pick_sections
 
 DESCRIPTION = (
     "Evaluate the simulated-anode runs for the paper against the real 3D volumes. "
     "LR volumes are generated over the whole depth and width of the real volumes, "
-    "conditioned on the training depth profile, and refined by SR. Both are "
+    "placed over the coating depth by the depth input without a fraction target, "
+    "and refined by SR. Both are "
     "compared with the real volumes on their own grid: LR with the real volumes "
     "area-downsampled to the LR grid, SR with them at source resolution. Writes "
     "anode-results.json to --out and caches the volumes in its cache/; "
@@ -66,7 +68,8 @@ def evaluate(args):
     lr_run = resolve_path(api.config.source.lr_run)
     data = api.lr.config.data
     phases = data.num_phases
-    scale = data.crop_size // data.lo_res_size
+    scale = data.scale
+    export = read_export(run, "sr")
     cache = cache_dir(args.out, run, args.smoke)
 
     real = [load_volume(path).to(torch.uint8) for path in real_volume_paths(data)]
@@ -84,8 +87,8 @@ def evaluate(args):
     results = {
         "run": shorten_path(run),
         "lr_run": api.config.source.lr_run,
-        "best_step": load_yaml(run / "selection" / "scores.yaml")["best_step"],
-        "lr_best_step": load_yaml(lr_run / "selection" / "scores.yaml")["best_step"],
+        "step": int(export["step"]),
+        "lr_step": int(export["lr"]["step"]),
         "training_minutes": wall_minutes(run / "tensorboard"),
         "lr_training_minutes": wall_minutes(lr_run / "tensorboard"),
         "real_volumes": len(real),
@@ -96,7 +99,7 @@ def evaluate(args):
         "baselines": {},
     }
     for name, upsample in (("nearest", upsample_nearest), ("linear", upsample_linear)):
-        volumes = [upsample(p, api.scale_factor) for p in probs[:hr_samples]]
+        volumes = [upsample(p, api.scale) for p in probs[:hr_samples]]
         results["baselines"][name] = summary(
             volumes, real, phases, full=name == "nearest"
         )

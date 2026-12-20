@@ -19,32 +19,23 @@ class PipelineEstimate:
 
 
 class HighResolutionPipeline:
+    """LR generation then SR refinement at the source resolution."""
+
     def __init__(self, weights, lr_weights=None, device=None):
         self.sr = SuperResolutionAPI(weights, device, lr_weights=lr_weights)
         self.lr = self.sr.lr
-        self.sr_tiling = dict(
-            zip(("tile_size", "overlap"), self.sr.default_tiling(), strict=True)
-        )
 
     @property
     def device(self):
         return self.lr.device
 
     @property
-    def crop_size(self):
-        return self.lr.crop_size
-
-    @property
     def num_phases(self):
         return self.lr.num_phases
 
     @property
-    def height_enabled(self):
-        return self.lr.config.conditioning.height_enabled
-
-    @property
-    def height_extent(self):
-        return self.lr.config.data.height_extent if self.height_enabled else None
+    def depth_extent(self):
+        return self.lr.config.data.depth_extent
 
     def prepare_image(self, image):
         return self.lr.prepare_image(image)
@@ -55,26 +46,26 @@ class HighResolutionPipeline:
         blocks=None,
         shape=None,
         anchors=(),
-        height_origin=0.0,
-        height_extent=None,
+        fractions=None,
+        profile=None,
+        guidance=None,
     ):
-        height = {"height_origin": height_origin, "height_extent": height_extent}
         low = self.lr.estimate_memory(
-            blocks=blocks, shape=shape, anchors=anchors, probabilities=True, **height
+            blocks=blocks,
+            shape=shape,
+            anchors=anchors,
+            fractions=fractions,
+            profile=profile,
+            guidance=guidance,
+            probabilities=True,
         )
-        return PipelineEstimate(
-            low, self.sr.estimate_memory(low.shape, **self.sr_tiling, **height)
-        )
+        return PipelineEstimate(low, self.sr.estimate_memory(low.shape))
 
     def check_memory(self, estimate):
         self.lr.check_memory(estimate.low)
         self.sr.check_memory(estimate.high)
 
-    def generate(self, *, seed=None, height_origin=0.0, height_extent=None, **options):
-        conditions = {
-            "seed": seed,
-            "height_origin": height_origin,
-            "height_extent": height_extent,
-        }
-        coarse = self.lr.generate_probs(**conditions, **options)
-        return self.sr.refine(coarse, **self.sr_tiling, **conditions)
+    def generate(self, *, seed=None, depth_origin=0.0, depth_extent=None, **options):
+        depth = {"depth_origin": depth_origin, "depth_extent": depth_extent}
+        coarse = self.lr.generate_probs(seed=seed, **depth, **options)
+        return self.sr.refine(coarse, seed=seed, **depth)

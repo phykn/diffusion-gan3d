@@ -19,7 +19,7 @@ button { color:inherit; }
 .number-control input.toggle { appearance:auto; -moz-appearance:auto; justify-self:end; width:16px; height:16px; accent-color:var(--ink); }
 .number-control input::-webkit-inner-spin-button,.number-control input::-webkit-outer-spin-button,.blocks-control input::-webkit-inner-spin-button,.blocks-control input::-webkit-outer-spin-button { margin:0; appearance:none; }
 .status { min-height:34px; margin:0; color:var(--muted); font-size:11px; line-height:1.45; }.status--error { color:var(--error); }
-.metrics { display:grid; grid-template-columns:1fr 1fr; margin:0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }.metrics div { padding:13px 0; }.metrics div+div { padding-left:14px; border-left:1px solid var(--line); }.metrics dt { color:var(--muted); font-size:9px; text-transform:uppercase; letter-spacing:.08em; }.metrics dd { margin:4px 0 2px; color:var(--ink); font-size:22px; }
+.metrics { display:grid; grid-template-columns:1fr 1fr; margin:0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }.metrics div { padding:13px 0; }.metrics div:nth-child(even) { padding-left:14px; border-left:1px solid var(--line); }.metrics div:nth-child(n+3) { border-top:1px solid var(--line); }.metrics dt { color:var(--muted); font-size:9px; text-transform:uppercase; letter-spacing:.08em; }.metrics dd { margin:4px 0 2px; color:var(--ink); font-size:22px; }
 .server-state { display:flex; align-items:center; gap:8px; margin-top:auto; color:var(--muted); font-size:10px; }.server-state span { width:7px; height:7px; border-radius:50%; background:#c2a048; }.server-state.ready span { background:#55b98b; box-shadow:0 0 0 3px rgb(85 185 139 / 12%); }
 .editor-main { min-width:0; min-height:100vh; flex:1; }
 .workspace {
@@ -55,3 +55,4 @@ button { color:inherit; }
 @media (max-width:700px) { .app { flex-direction:column; }.sidebar { width:100%; min-width:0; height:auto; max-height:none; border-right:0; border-bottom:1px solid var(--line); }.editor-main { min-height:auto; }.workspace { padding:12px; }.panel-header { align-items:flex-start; flex-direction:column; }.canvas-wrap { height:58vh; min-height:350px; } }
 
 .number-control select { min-width:0; max-width:155px; padding:6px; border:1px solid var(--line); border-radius:6px; color:var(--ink); background:white; }
+.profile-input { width:100%; padding:8px 10px; border:0; border-radius:8px; outline:0; color:var(--ink); background:var(--soft); font:12px ui-monospace,monospace; resize:vertical; }

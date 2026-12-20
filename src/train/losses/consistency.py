@@ -1,10 +1,9 @@
 from src.data.resize import downsample
 
 
-def consistency_loss(high, low, tolerance, mask):
+def consistency_loss(high, low, tolerance):
+    """SR output downsampled to the LR grid must match the clean LR fractions;
+    errors below tolerance are free, so fine boundaries can still move."""
     reconstructed = downsample(high, tuple(low.shape[2:]))
-    squared = (reconstructed - low).square()
-    mask = mask.to(squared)
-    error = (squared * mask).sum() / (mask.sum() * low.shape[1]).clamp_min(1)
-    # A dead zone lets fine boundaries adapt without forcing block-shaped phases.
+    error = (reconstructed - low).square().mean()
     return (error - tolerance).clamp_min(0), error

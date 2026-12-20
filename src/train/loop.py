@@ -10,38 +10,27 @@ from src.config.io import save_yaml
 from src.console import paint, warning
 from src.export import write_export
 from src.train.checkpoint import FORMAT, VERSION, save_checkpoint
-from src.train.metrics import selection_metrics, write_metrics
-from src.train.selection import (
-    CheckpointSelection,
-    SRCheckpointSelection,
-    build_reference,
-)
+from src.train.evaluation import SectionScore
+from src.train.metrics import write_metrics
 
 DONE = ".done"
 
 
 class TrainingRun:
-    """One stage's step loop in its run folder; Ctrl+C saves at a step boundary."""
+    """One stage's step loop in its run folder; Ctrl+C saves at a step boundary.
+
+    generator.pt always holds the last EMA weights; checkpoints keep the
+    training state and a copy of the EMA weights of their step.
+    """
 
     def __init__(self, trainer, root, payload=None):
         self.trainer = trainer
         self.root = root
         self.path_maps = [] if payload is None else payload["path_maps"]
         self.archived_step = None
-        config = trainer.config
-        reference = build_reference(trainer.samplers)
-        samples = config.selection.samples
-        if config.stage == "lr":
-            self.selection = CheckpointSelection(
-                reference, samples, config.conditioning.height_enabled
-            )
-        else:
-            self.selection = SRCheckpointSelection.from_bank(
-                reference, samples, trainer.bank
-            )
         if payload is not None:
             trainer.load_state_dict(payload)
-            self.selection.load_state_dict(payload["selection"])
+        self.evaluate = SectionScore(trainer)
 
     def train(self):
         trainer = self.trainer
@@ -52,7 +41,6 @@ class TrainingRun:
             raise ValueError("train.total_steps must exceed the completed steps.")
         self.root.mkdir(parents=True, exist_ok=False)
         save_yaml(self.root / "train.yaml", config)
-        self.selection.restore(trainer, self.root)
         with (
             deferred_sigint() as stop,
             SummaryWriter(self.root / "tensorboard") as writer,
@@ -88,29 +76,29 @@ class TrainingRun:
         return self.root
 
     def save(self, done, writer):
-        """Score and export every weights_every_steps; checkpoint every
-        archive_every_steps; both at the last step."""
+        """Export and score every export_every_steps; checkpoint every
+        checkpoint_every_steps; both at the last step."""
         train = self.trainer.config.train
         last = done == train.total_steps
-        weights = last or done % train.weights_every_steps == 0
-        if weights:
-            self.score(writer)
+        export = last or done % train.export_every_steps == 0
+        if export:
+            self.score(done, writer)
             writer.flush()
-        if last or done % train.archive_every_steps == 0:
+        if last or done % train.checkpoint_every_steps == 0:
             self.archive()
-        if weights:
+        if export:
             self.save_weights()
 
-    def score(self, writer):
-        entry = self.selection.update(self.trainer, self.root)
-        best = self.selection.best()
-        write_metrics(writer, entry["step"], selection_metrics(entry, best))
-        line = f"step {entry['step']:>7}  structure {entry['structure']:.3f}"
-        if best["step"] == entry["step"]:
-            tqdm.write(paint(f"{line}  * new best", "green"))
-        else:
-            best_text = f"best {best['structure']:.3f} @ {best['step']}"
-            tqdm.write(f"{line}  {paint(best_text, 'dim')}")
+    def score(self, step, writer):
+        scores = self.evaluate(self.trainer)
+        if not scores:
+            return
+        write_metrics(
+            writer,
+            step,
+            {f"evaluation/{name}": value for name, value in scores.items()},
+        )
+        tqdm.write(paint(f"step {step:>7}  structure {scores['structure']:.3f}", "dim"))
 
     def archive(self):
         trainer = self.trainer
@@ -120,7 +108,6 @@ class TrainingRun:
             "stage": trainer.config.stage,
             "step": trainer.completed_steps,
             "config": to_dict(trainer.config),
-            "selection": self.selection.state_dict(),
             "path_maps": self.path_maps,
             **trainer.state_dict(),
         }
@@ -128,12 +115,7 @@ class TrainingRun:
         self.archived_step = trainer.completed_steps
 
     def save_weights(self):
-        payload = (
-            self.selection.best_payload(self.trainer)
-            if self.selection.best()
-            else self.current_export()
-        )
-        write_export(self.root / "generator.pt", payload)
+        write_export(self.root / "generator.pt", self.current_export())
 
     def current_export(self):
         trainer = self.trainer

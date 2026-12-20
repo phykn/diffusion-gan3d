@@ -1,5 +1,5 @@
 import math
-from typing import Annotated
+from typing import Annotated, Literal
 
 import torch
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
@@ -17,6 +17,8 @@ ProbabilityPlane = Annotated[list[ProbabilityRow], Field(min_length=1)]
 ProbabilityImage = Annotated[
     list[ProbabilityPlane], Field(min_length=1, max_length=256)
 ]
+Fractions = Annotated[list[Probability], Field(min_length=1, max_length=256)]
+Pixels = Annotated[float, Field(allow_inf_nan=False)]
 
 
 def image_planes(image):
@@ -50,21 +52,24 @@ class Request(BaseModel):
 
 class AnchorRequest(Request):
     image: Annotated[LabelImage | ProbabilityImage, AfterValidator(check_rectangular)]
-    axis: Annotated[int, Field(ge=0, le=2, strict=True)]
-    index: Index
+    plane: Literal["xy", "xz", "yz"] = "xy"
+    at: Index = 0
     position: tuple[Index, Index] | None = None
 
     def check_limits(self, cfg):
         check_image_size(self.image, cfg.max_size)
-        if self.index >= cfg.max_size or (
+        if self.at >= cfg.max_size or (
             self.position is not None and max(self.position) >= cfg.max_size
         ):
             raise ValueError("anchor coordinates exceed the server size limit")
 
     def to_anchor(self):
-        return PlaneAnchor(
-            torch.tensor(self.image), self.axis, self.index, self.position
-        )
+        return PlaneAnchor(torch.tensor(self.image), self.plane, self.at, self.position)
+
+
+class ProfileRequest(Request):
+    interpolation: Literal["linear", "constant"] = "linear"
+    points: list[tuple[Probability, Fractions]] = Field(min_length=1, max_length=256)
 
 
 class GenerateRequest(Request):
@@ -72,8 +77,11 @@ class GenerateRequest(Request):
     blocks: Dimension | tuple[Dimension, Dimension, Dimension] | None = None
     shape: Dimension | tuple[Dimension, Dimension, Dimension] | None = None
     seed: int | None = Field(default=None, ge=0, le=2**64 - 1, strict=True)
-    height_origin: float = Field(default=0.0, ge=0, allow_inf_nan=False)
-    height_extent: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    fractions: Fractions | None = None
+    profile: ProfileRequest | None = None
+    guidance: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    depth_origin: Pixels = 0.0
+    depth_extent: Pixels | None = Field(default=None, gt=0)
     tortuosity: bool = False
 
     def check_limits(self, cfg):
@@ -86,6 +94,15 @@ class GenerateRequest(Request):
                 raise ValueError("shape exceeds the server limit")
         if self.blocks is not None and max(as_shape(self.blocks)) > cfg.max_blocks:
             raise ValueError("block count exceeds the server limit")
+
+    def targets(self):
+        """The LR options that steer generation, as LowResolutionAPI takes them."""
+        return {
+            "anchors": tuple(anchor.to_anchor() for anchor in self.anchors),
+            "fractions": self.fractions,
+            "profile": None if self.profile is None else self.profile.model_dump(),
+            "guidance": self.guidance,
+        }
 
 
 class PrepareRequest(Request):

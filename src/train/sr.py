@@ -1,14 +1,10 @@
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
-import torch.nn.functional as F
 from tqdm import trange
 
-from src.axes import PLANES
-from src.data.augment import augment_volumes, build_volume_transforms
+from src.data.augment import flip_volumes
 from src.data.crops import CropSampler
-from src.data.phases import encode_phases
-from src.data.profile import measure_image_profile
 from src.data.resize import resize_phases
 from src.export import (
     build_diffusion,
@@ -18,56 +14,44 @@ from src.export import (
     export_payload,
     load_denoiser,
 )
-from src.rng import rand, randint
-from src.sampling.conditions import LRConditions, make_height_plan
+from src.rng import rand, randint, randn
+from src.sampling.inputs import DepthPlacement, TileInputs
 from src.sampling.memory import check_memory, estimate_memory
 from src.sampling.plan import make_plan
 from src.sampling.sampler import Predictor, TileSampler
-from src.stats.labels import phase_profile
 from src.train.core import StepInputs, Trainer
 from src.train.losses.consistency import consistency_loss
 
 
 def corrupt_coarse(low, probability, strength, generator):
-    """Replace random blocks of the LR input by random phases.
-
-    Returns the corrupted input and the realized corruption level per volume.
-    """
-    if probability == 0 or strength == 0:
-        return low, low.new_zeros(len(low))
-    device = low.device
+    """Gaussian noise on LR fractions (noise conditioning augmentation, Ho et
+    al. 2022): with `probability`, x = 2 low - 1 becomes sqrt(1 - s^2) x + s e
+    with s uniform in [0, strength]. Returns the fractions and s per volume."""
     count = len(low)
-    shape = (count, 1, *(max(1, n // 4) for n in low.shape[2:]))
-    active = rand((count, 1, 1, 1, 1), generator, device) < probability
-    level = rand((count, 1, 1, 1, 1), generator, device) * strength * active
-    blocks = (rand(shape, generator, device) < level).float()
-    mask = F.interpolate(blocks, size=low.shape[2:], mode="nearest").bool() & active
-    labels = randint(low.shape[1], (count, *shape[2:]), generator, device)
-    replacement = F.interpolate(
-        encode_phases(labels, low.shape[1]), size=low.shape[2:], mode="nearest"
-    )
-    corrupted = torch.where(mask, replacement, low)
-    # Matching replacements do not count toward the realized level.
-    level = (corrupted - low).abs().mean(dim=(2, 3, 4)).sum(1) * 0.5
-    return corrupted, level
+    device = low.device
+    active = rand((count,), generator, device) < probability
+    level = rand((count,), generator, device) * strength * active
+    s = level.view(-1, 1, 1, 1, 1)
+    noise = randn(low.shape, generator, device)
+    signal = low.mul(2).sub(1)
+    corrupted = (1 - s.square()).sqrt() * signal + s * noise
+    return corrupted.add(1).mul(0.5), level
 
 
 @dataclass
 class Bank:
-    """Frozen LR volumes and the real side-crop conditions they came from."""
+    """Frozen LR volumes and the depth of their top rows in real side images."""
 
     volumes: torch.Tensor  # [N, K, l, l, l] LR fractions on the CPU
-    height_origins: torch.Tensor | None  # [N] source pixels
-    height_extents: torch.Tensor | None  # [N] source pixels
-    conditions: list[dict] = field(default_factory=list)
+    depth_origins: torch.Tensor  # [N] source pixels
+    depth_extents: torch.Tensor  # [N] source pixels
     next_index: int = 0
 
     def state_dict(self):
         return {
             "volumes": self.volumes,
-            "height_origins": self.height_origins,
-            "height_extents": self.height_extents,
-            "conditions": [dict(item) for item in self.conditions],
+            "depth_origins": self.depth_origins,
+            "depth_extents": self.depth_extents,
             "next_index": self.next_index,
         }
 
@@ -75,53 +59,29 @@ class Bank:
     def from_state(cls, state):
         return cls(
             volumes=state["volumes"],
-            height_origins=state["height_origins"],
-            height_extents=state["height_extents"],
-            conditions=[dict(item) for item in state["conditions"]],
+            depth_origins=state["depth_origins"],
+            depth_extents=state["depth_extents"],
             next_index=int(state["next_index"]),
         )
 
 
-def crop_profile(image, origin, extent, crop_size, bins):
-    """The depth profile of one side crop as a constant profile over the
-    whole source height, flat beyond the crop."""
-    values = measure_image_profile(image[None], bins)[0].T.tolist()  # [bins][K]
-    start = origin / extent
-    length = crop_size / extent
-    points = [[0.0, values[0]]] if start > 0 else []
-    points.extend(
-        [start + index * length / len(values), value]
-        for index, value in enumerate(values)
-    )
-    points.append([1.0, values[-1]])
-    return {"axis": "z", "points": points, "interpolation": "constant"}
-
-
 class SRTrainer(Trainer):
     """SR refines volumes of the frozen LR model, kept in a bank that travels in
-    the checkpoint; each takes its height and profile from a real side crop.
-    """
+    the checkpoint; each takes its depth from a real side crop."""
 
     def __init__(self, config, device, planes, lr, bank=None):
         super().__init__(config, device, planes)
         self.lr_export = check_export(lr, "lr")
         self.lr_config = export_config(self.lr_export)
         check_lr_source(self.lr_config, config)
-        self.volume_transforms = build_volume_transforms(config)
-        self.side_samplers = (
-            {
-                axis: CropSampler(
-                    planes[PLANES[axis]],
-                    config.data.crop_size,
-                    config.data.lo_res_size,
-                    self.num_phases,
-                )
-                for axis in self.axes
-                if axis != 0
-            }
-            if self.height
-            else {}
-        )
+        data = config.data
+        self.side_samplers = {
+            axis: CropSampler(
+                planes[plane], data.sr_size, data.lr_size, self.num_phases
+            )
+            for axis, plane in zip(self.axes, self.planes, strict=True)
+            if axis != 0
+        }
         self._lr_sampling = None
         self.bank = self.create_bank() if bank is None else bank
 
@@ -132,93 +92,49 @@ class SRTrainer(Trainer):
             diffusion = build_diffusion(cfg).to(self.device)
             sampler = TileSampler(Predictor(model, diffusion, cfg, self.device))
             patch = cfg.patch_size
-            plan = make_plan(
-                (patch,) * 3,
-                patch,
-                model.downsample_factor,
-                0,
-            )
+            plan = make_plan((patch,) * 3, patch, model.downsample_factor, 0)
             estimate = estimate_memory(
                 plan,
                 self.num_phases,
                 cfg.model.generator.channels[0],
                 self.device,
                 probabilities=True,
-                volume_input=cfg.profile_enabled,
             )
             self._lr_sampling = sampler, plan, estimate
         return self._lr_sampling
 
-    def bank_condition(self):
-        """Height and profile of a random real side crop (none without height)."""
-        if not self.height:
-            return {}
+    def bank_depth(self):
+        """The top-row depth of a random real side crop."""
         generator = self.random["bank"]
         axes = sorted(self.side_samplers)
         axis = axes[int(randint(len(axes), (), generator))]
         crop = self.side_samplers[axis].sample(1, generator)
-        origin, extent = float(crop.height_origins[0]), float(crop.height_extents[0])
-        record = {
-            "plane": PLANES[axis],
-            "height_origin": origin,
-            "height_extent": extent,
-        }
-        spatial = self.lr_config.conditioning.spatial_profile
-        if spatial.enabled:
-            record["vf_profile"] = crop_profile(
-                crop.images[0],
-                origin,
-                extent,
-                self.config.data.crop_size,
-                spatial.num_bins,
-            )
-        return record
+        return float(crop.depth_origins[0]), float(crop.depth_extents[0])
 
-    def bank_volume(self, record):
+    def bank_volume(self, origin, extent):
         seed = int(randint(2**62, (), self.random["bank"]))
-        options = {
-            key: record[key]
-            for key in ("height_origin", "height_extent", "vf_profile")
-            if key in record
-        }
         sampler, plan, estimate = self.bank_sampling()
-        plan = make_height_plan(
-            self.lr_config,
-            plan.output_shape,
-            self.lr_config.patch_size,
-            plan.margin,
-            plan.overlap,
-            record.get("height_origin", 0.0),
-            record.get("height_extent"),
-        )
-        conditions = LRConditions(self.lr_config, plan, self.device, **options)
+        depth = DepthPlacement(self.lr_config, origin, extent)
         return sampler.sample(
             plan,
             seed=seed,
-            conditions=conditions,
-            guidance=self.config.lr_bank.guidance,
+            inputs=TileInputs(self.lr_config, plan, self.device, depth),
             probabilities=True,
             storage=check_memory(estimate, self.device, "auto"),
         )
 
     def create_bank(self):
-        count = self.config.lr_bank.size
-        records, volumes = [], []
-        for _ in trange(count, desc="LR bank", dynamic_ncols=True):
-            record = self.bank_condition()
-            records.append(record)
-            volumes.append(self.bank_volume(record))
+        volumes, origins, extents = [], [], []
+        for _ in trange(self.config.lr_bank.size, desc="LR bank", dynamic_ncols=True):
+            origin, extent = self.bank_depth()
+            volumes.append(self.bank_volume(origin, extent))
+            origins.append(origin)
+            extents.append(extent)
         return Bank(
             volumes=torch.stack(volumes),
-            height_origins=self._heights(records, "height_origin"),
-            height_extents=self._heights(records, "height_extent"),
-            conditions=records,
+            depth_origins=torch.tensor(origins),
+            depth_extents=torch.tensor(extents),
         )
-
-    def _heights(self, records, key):
-        if not self.height:
-            return None
-        return torch.tensor([record[key] for record in records])
 
     def refresh_bank(self, step):
         """Replace the oldest bank volume every refresh_every_steps."""
@@ -227,12 +143,10 @@ class SRTrainer(Trainer):
             return
         bank = self.bank
         index = bank.next_index
-        record = self.bank_condition()
-        bank.volumes[index] = self.bank_volume(record)
-        if self.height:
-            bank.height_origins[index] = record["height_origin"]
-            bank.height_extents[index] = record["height_extent"]
-        bank.conditions[index] = record
+        origin, extent = self.bank_depth()
+        bank.volumes[index] = self.bank_volume(origin, extent)
+        bank.depth_origins[index] = origin
+        bank.depth_extents[index] = extent
         bank.next_index = (index + 1) % len(bank.volumes)
 
     def export_payload(self, step, model):
@@ -249,68 +163,34 @@ class SRTrainer(Trainer):
         config = self.config
         batch = config.train.volume_batch_size
         generator = self.random["bank"]
-        real = self.real_crops()
         indices = randint(len(self.bank.volumes), (batch,), generator)
-        low = self.bank.volumes[indices].to(self.device)
-        low = augment_volumes(low, self.volume_transforms, generator)
-        conditioning = config.conditioning
+        low = flip_volumes(self.bank.volumes[indices].to(self.device), generator)
+        corruption = config.corruption
         coarse, level = corrupt_coarse(
-            low,
-            conditioning.coarse_corruption_probability,
-            conditioning.coarse_corruption_strength,
-            generator,
+            low, corruption.probability, corruption.strength, generator
         )
-        conditions = {
-            "coarse": resize_phases(coarse, (self.patch_size,) * 3),
-            "corruption_level": level,
-        }
-        if self.height:
-            conditions["height"] = self.volume_height(
-                self.bank.height_origins[indices], self.bank.height_extents[indices]
-            )
+        depths = self.row_depths(
+            self.bank.depth_origins[indices], self.bank.depth_extents[indices]
+        )
         return StepInputs(
             step=step,
-            transition=self.sample_transition() if transition is None else transition,
-            real=real,
-            conditions=conditions,
-            extra={
-                "low": low,
-                "coarse_mask": (coarse == low).all(1, keepdim=True),
+            transition=self.sample_transition(transition),
+            real=self.real_crops(),
+            depths=depths,
+            conditions={
+                "coarse": resize_phases(coarse, (self.patch_size,) * 3),
+                "corruption_level": level,
             },
-            diagnostics={
-                "coarse_corruption_mse": (coarse - low).square().mean(),
-                "coarse_corruption_level": level.mean(),
-            },
+            extra={"low": low},
+            diagnostics={"corruption/level": level.mean()},
         )
 
     def objective(self, inputs, clean_probs):
-        loss = self.config.loss
-        extra = inputs.extra
-        low = extra["low"]
-        total = clean_probs.sum(dtype=torch.float32) * 0.0
-        diagnostics = {}
-        for value, values in (
-            self.group_statistics_term(inputs, clean_probs, low),
-            self.mirror_balance_term(clean_probs),
-        ):
-            diagnostics.update(values)
-            if value is not None:
-                total = total + value
-        consistency, error = consistency_loss(
-            clean_probs, low, loss.downsample_mse_tolerance, extra["coarse_mask"]
+        consistency = self.config.loss.consistency
+        value, error = consistency_loss(
+            clean_probs, inputs.extra["low"], consistency.tolerance
         )
-        total = total + loss.downsample_consistency_weight * consistency
-        depth = low.shape[-3]
-        detached = clean_probs.detach()
-        target = phase_profile(low.detach(), self.num_phases)
-        soft = phase_profile(detached, self.num_phases, depth)
-        labels = phase_profile(detached.argmax(1), self.num_phases, depth)
-        diagnostics.update(
-            {
-                "consistency": consistency.detach(),
-                "lr_mse": error.detach(),
-                "profile/sr_coarse_soft_mae": (soft - target).abs().mean(),
-                "profile/sr_coarse_label_mae": (labels - target).abs().mean(),
-            }
-        )
-        return total, diagnostics
+        return consistency.weight * value, {
+            "loss/consistency": value.detach(),
+            "lr_mse": error.detach(),
+        }

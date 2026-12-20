@@ -1,11 +1,10 @@
 import math
-from itertools import combinations
 
 import numpy as np
 import torch
 
 from src.axes import AXIS_NAMES, PLANES, PORE_PHASE
-from src.stats.sections import label_sections, section_errors, two_point
+from src.stats.sections import label_sections, section_errors
 from src.stats.volume import spanning_fractions, tilt_balance
 
 
@@ -18,24 +17,20 @@ def write_metrics(writer, step, metrics):
 
 
 @torch.no_grad()
-def structure_metrics(probs, real, groups):
+def structure_metrics(probs, real):
     """structure/* tags of [B, K, D, H, W] predictions against real sections."""
     probs = probs.detach().float().cpu()
     labels = probs.argmax(1).numpy()
-    percolation, metrics = measure_percolation(labels, probs.shape[1])
-    curves, sections = measure_sections(probs, real)
     return {
-        **metrics,
+        **measure_percolation(labels, probs.shape[1]),
         **measure_tilt(labels, probs.shape[1]),
-        **sections,
-        **measure_axis_gaps(percolation, curves, groups),
+        **measure_sections(probs, real),
     }
 
 
 def measure_percolation(labels, phases):
     """Spanning fraction of each phase along z/y/x."""
     metrics = {}
-    percolation = np.zeros((phases, 3))
     for phase in range(phases):
         span, lower = [], []
         for volume in labels:
@@ -48,13 +43,13 @@ def measure_percolation(labels, phases):
                     for axis in range(3)
                 ]
             )
-        percolation[phase] = np.mean(span, axis=0)
+        span = np.mean(span, axis=0)
         lower = np.mean(lower, axis=0)
         for axis, name in enumerate(AXIS_NAMES):
             prefix = f"structure/phase_{phase}/percolation"
-            metrics[f"{prefix}_{name}"] = percolation[phase, axis]
+            metrics[f"{prefix}_{name}"] = float(span[axis])
             metrics[f"{prefix}_lower_bound_{name}"] = float(lower[axis])
-    return percolation, metrics
+    return metrics
 
 
 def measure_tilt(labels, phases):
@@ -70,10 +65,8 @@ def measure_tilt(labels, phases):
 
 
 def measure_sections(probs, real):
-    """Section errors per plane against the real crops, and the generated
-    two-point curves."""
+    """Section errors per plane against the real crops."""
     metrics = {}
-    curves = {}
     for axis, images in real.items():
         images = label_sections(images.detach().cpu())
         planes = probs.movedim(axis + 2, 1).flatten(0, 1)
@@ -83,43 +76,4 @@ def measure_sections(probs, real):
         )
         for name, value in section_errors(images, fake)._asdict().items():
             metrics[f"structure/{PLANES[axis]}/{name}"] = value
-        curves[axis] = two_point(fake)
-    return curves, metrics
-
-
-def measure_axis_gaps(percolation, curves, groups):
-    """How far the axes judged by one critic differ in percolation and two-point
-    correlation."""
-    metrics = {}
-    for group, axes in groups.items():
-        pairs = list(combinations([a for a in axes if a in curves], 2))
-        if not pairs:
-            continue
-        metrics[f"structure/{group}/percolation_axis_gap"] = float(
-            np.mean(
-                [np.abs(percolation[:, a] - percolation[:, b]).mean() for a, b in pairs]
-            )
-        )
-        metrics[f"structure/{group}/two_point_axis_gap"] = float(
-            np.mean(
-                [
-                    np.mean(
-                        [
-                            float((x - y).abs().mean())
-                            for x, y in zip(curves[a], curves[b], strict=True)
-                        ]
-                    )
-                    for a, b in pairs
-                ]
-            )
-        )
     return metrics
-
-
-def selection_metrics(entry, best):
-    """selection/* tags of one scored step."""
-    values = {
-        f"selection/{name}": value for name, value in entry.items() if name != "step"
-    }
-    values["selection/best_step"] = best["step"]
-    return values

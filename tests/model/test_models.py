@@ -16,9 +16,8 @@ def _denoiser(**kwargs):
         channels=(4, 8),
         embedding_channels=8,
         latent_channels=4,
+        depth_channels=2,
         gradient_checkpointing=False,
-        height_enabled=False,
-        profile_enabled=False,
         coarse_enabled=False,
     )
     return Denoiser3D(**{**options, **kwargs})
@@ -29,11 +28,16 @@ def _critic(**kwargs):
         num_phases=3,
         channels=(4, 8),
         embedding_channels=8,
+        depth_channels=0,
         gradient_checkpointing=False,
-        height_channels=0,
         pyramid_min_size=16,
     )
     return PairCritic2D(**{**options, **kwargs})
+
+
+def _depth(x, channels=2):
+    """A depth encoding of every z row of x."""
+    return torch.rand(x.shape[0], channels, x.shape[2]) * 2 - 1
 
 
 def _inputs(batch=1, size=(4, 4, 4), phases=3):
@@ -125,134 +129,54 @@ def test_clean_output_is_a_latent_conditioned_simplex_with_gradients():
     model = _denoiser()
     inputs = torch.randn(2, 3, 4, 6, 8, requires_grad=True)
     time = torch.tensor([0, 1])
+    depth = _depth(inputs)
     latent = torch.ones(2, 4, requires_grad=True)
-    first = model(inputs, time, torch.zeros(2, 4))
-    clean = model(inputs, time, latent)
+    first = model(inputs, time, torch.zeros(2, 4), depth=depth)
+    clean = model(inputs, time, latent, depth=depth)
     probs = (clean + 1.0) / 2.0
     assert clean.shape == inputs.shape
     assert -1.0 <= float(clean.detach().min()) <= float(clean.detach().max()) <= 1.0
     torch.testing.assert_close(probs.sum(1), torch.ones_like(probs[:, 0]))
     assert not torch.equal(first, clean)
+    assert not torch.equal(clean, model(inputs, time, latent, depth=depth.flip(-1)))
     clean.square().mean().backward()
     for grad in (inputs.grad, latent.grad):
         assert bool(torch.isfinite(grad).all()) and float(grad.abs().sum()) > 0
 
 
-def test_vf_presence_mask_matches_the_null_and_conditioned_paths():
-    model = _denoiser()
-    with torch.no_grad():
-        for parameter in model.vf_mlp.parameters():
-            parameter.normal_()
-    _, time, latent = _inputs(2)
-    vf = torch.tensor([[0.2, 0.3, 0.5], [0.6, 0.2, 0.2]])
-    masked = model.embed(time, latent, vf, torch.tensor([True, False]))
-    torch.testing.assert_close(masked[0], model.embed(time, latent, vf)[0])
-    torch.testing.assert_close(masked[1], model.embed(time, latent)[1])
-
-
-def test_masked_vf_rows_receive_no_gradient():
-    model = _denoiser()
-    with torch.no_grad():
-        for parameter in model.vf_mlp.parameters():
-            parameter.normal_()
-    _, time, latent = _inputs(2)
-    vf = torch.tensor([[0.2, 0.3, 0.5], [0.6, 0.2, 0.2]], requires_grad=True)
-    model.embed(time, latent, vf, torch.tensor([True, False])).sum().backward()
-    assert float(vf.grad[0].abs().sum()) > 0
-    assert torch.equal(vf.grad[1], torch.zeros(3))
-
-
-def test_zero_initialized_vf_adapter_keeps_the_unconditioned_output():
+def test_depth_must_cover_every_z_row():
     model = _denoiser()
     x, time, latent = _inputs()
-    vf = torch.tensor([[0.2, 0.3, 0.5]], requires_grad=True)
-    torch.testing.assert_close(model(x, time, latent, vf=vf), model(x, time, latent))
-    model(x, time, latent, vf=vf).square().sum().backward()
-    assert model.vf_mlp[-1].weight.grad.abs().sum() > 0
+    with pytest.raises(ValueError, match="every z row"):
+        model(x, time, latent, depth=torch.zeros(1, 2, 3))
 
 
-def test_guidance_blends_the_unconditional_branch_without_vf_and_profile():
-    model = _denoiser(height_enabled=True, profile_enabled=True).eval()
-    with torch.no_grad():
-        for parameter in model.vf_mlp.parameters():
-            parameter.normal_()
-    x, time, latent = _inputs()
-    height = torch.rand(1, 1, 4, 4, 4)
-    conditioned = dict(
-        vf=torch.tensor([[0.2, 0.3, 0.5]]),
-        profile=torch.full((1, 3, 4), 1 / 3),
-        height=height,
-    )
-    with torch.no_grad():
-        conditional = model.predict_logits(x, time, latent, **conditioned)
-        unconditional = model.predict_logits(x, time, latent, height=height)
-        for guidance in (0.0, 0.5, 1.0, 2.0):
-            expected = unconditional + guidance * (conditional - unconditional)
-            torch.testing.assert_close(
-                model.predict_guided_logits(x, time, latent, guidance, **conditioned),
-                expected,
-            )
-        # Without vf and profile there is nothing to drop.
-        torch.testing.assert_close(
-            model.predict_guided_logits(x, time, latent, 0.0, height=height),
-            unconditional,
-        )
-
-
-def test_guidance_takes_one_pass_without_a_guided_condition(monkeypatch):
-    model = _denoiser()
-    calls = []
-    original = model.predict_logits
-    monkeypatch.setattr(
-        model, "predict_logits", lambda *a, **k: calls.append(1) or original(*a, **k)
-    )
-    x, time, latent = _inputs()
-    model.predict_guided_logits(x, time, latent, 0.9)
-    model.predict_guided_logits(x, time, latent, 1.0, vf=torch.full((1, 3), 1 / 3))
-    assert len(calls) == 2
-
-
-def test_sr_denoiser_takes_coarse_fractions_and_rejects_lr_conditions():
+def test_sr_denoiser_takes_coarse_fractions():
     model = _denoiser(coarse_enabled=True).eval()
     x, time, latent = _inputs()
+    depth = _depth(x)
     coarse = torch.full_like(x, 1 / 3)
     with torch.no_grad():
-        clean = model(x, time, latent, coarse=coarse)
+        clean = model(x, time, latent, depth=depth, coarse=coarse)
         corrupted = model(
-            x, time, latent, coarse=coarse, corruption_level=torch.tensor([0.5])
-        )
-    assert clean.shape == x.shape and not torch.equal(clean, corrupted)
-    assert model.vf_mlp is None
-    with pytest.raises(ValueError, match="volume fractions"):
-        model(x, time, latent, coarse=coarse, vf=torch.full((1, 3), 1 / 3))
-    with pytest.raises(ValueError, match="coarse"):
-        model(x, time, latent)
-    with pytest.raises(ValueError, match="coarse conditioning requires"):
-        _denoiser()(x, time, latent, coarse=coarse)
-
-
-def test_height_and_profile_inputs_are_checked():
-    model = _denoiser(height_enabled=True, profile_enabled=True)
-    x, time, latent = _inputs()
-    with pytest.raises(ValueError, match="height field"):
-        model(x, time, latent)
-    with pytest.raises(ValueError, match="profile must match"):
-        model(
             x,
             time,
             latent,
-            height=torch.zeros(1, 1, 4, 4, 4),
-            profile=torch.full((1, 3, 5), 1 / 3),
+            depth=depth,
+            coarse=coarse,
+            corruption_level=torch.tensor([0.5]),
         )
-    with pytest.raises(ValueError, match="height conditioning is disabled"):
-        _denoiser()(x, time, latent, height=torch.zeros(1, 1, 4, 4, 4))
-    with pytest.raises(ValueError, match="profile conditioning is disabled"):
-        _denoiser()(x, time, latent, profile=torch.full((1, 3, 4), 1 / 3))
+    assert clean.shape == x.shape and not torch.equal(clean, corrupted)
+    with pytest.raises(ValueError, match="coarse"):
+        model(x, time, latent, depth=depth)
+    with pytest.raises(ValueError, match="coarse"):
+        _denoiser()(x, time, latent, depth=depth, coarse=coarse)
 
 
 def test_single_voxel_bottleneck_is_supported():
     model = _denoiser(channels=(4, 8, 16, 32))
-    output = model(torch.randn(1, 3, 8, 8, 8), torch.zeros(1), torch.zeros(1, 4))
+    x = torch.randn(1, 3, 8, 8, 8)
+    output = model(x, torch.zeros(1), torch.zeros(1, 4), depth=_depth(x))
     assert output.shape == (1, 3, 8, 8, 8)
 
 
@@ -263,18 +187,32 @@ def test_critic_scores_pairs_at_every_pyramid_level():
     time = torch.tensor([0, 9])
     scores = critic(previous, current, time)
     assert [logits.shape for logits in scores] == [(2,)] * 3
-    assert not torch.equal(scores[0], critic(previous, current, time.flip(0))[0])
     sum(logits.sum() for logits in scores).backward()
     assert float(current.grad.abs().sum()) > 0
 
 
-def test_height_critic_scores_xy_sections_without_a_height_field():
-    critic = _critic(height_channels=1)
+def test_critic_blocks_start_as_the_identity():
+    # Fix-up: each residual branch ends in a zero convolution.
+    critic = _critic()
+    x = torch.randn(1, 4, 8, 8)
+    embedding = torch.randn(1, 8)
+    for block in critic.blocks[:1]:
+        torch.testing.assert_close(block(x, embedding), x)
+
+
+def test_side_critic_reads_the_depth_of_its_rows():
+    critic = _critic(depth_channels=2)
+    with torch.no_grad():
+        for block in critic.blocks:
+            block.conv2.weight.normal_()
     x = torch.randn(1, 3, 8, 8)
     time = torch.zeros(1, dtype=torch.long)
-    plain = critic(x, x, time)[0]
+    depth = torch.rand(1, 2, 8)
+    plain = critic(x, x, time, depth)[0]
     assert plain.shape == (1,)
-    assert not torch.equal(plain, critic(x, x, time, torch.rand(1, 1, 8, 8))[0])
+    assert not torch.equal(plain, critic(x, x, time, depth.flip(-1))[0])
+    with pytest.raises(ValueError, match="depth of every row"):
+        critic(x, x, time)
 
 
 def test_gradient_checkpointing_keeps_outputs_and_gradients():
@@ -285,7 +223,7 @@ def test_gradient_checkpointing_keeps_outputs_and_gradients():
         model = _denoiser(gradient_checkpointing=checkpointing).train()
         critic = _critic(gradient_checkpointing=checkpointing).train()
         x, time, latent = _inputs()
-        out = model(x, time, latent)
+        out = model(x, time, latent, depth=_depth(x))
         scores = critic(out[:, :, 0], out[:, :, 1], time)
         scores[0].sum().backward()
         results.append(

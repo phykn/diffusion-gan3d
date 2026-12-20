@@ -8,10 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
     add_device_argument,
-    add_height_arguments,
     add_out_argument,
     add_seed_argument,
-    generation_options,
+    find_export,
     non_negative_int,
     positive_int,
     prepare_output,
@@ -19,9 +18,7 @@ from scripts.check.common import (
 )
 from src.api import LowResolutionAPI
 from src.axes import PORE_PHASE
-from src.config.io import load_generation_settings
 from src.console import emit, paint, path_field, section, status
-from src.export import resolve_export
 from src.stats.volume import TILT_PAIRS, tilt_balance
 from src.storage import load_volume
 
@@ -31,9 +28,10 @@ def main(argv=None):
         description="Compare the signed particle tilt balance of generated and real "
         "volumes."
     )
-    parser.add_argument("--no-view", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
-        "--weight", type=Path, help="LR generator.pt or run folder to sample."
+        "--run",
+        type=Path,
+        help="Training run (run/NAME, NAME, NAME-lr) whose LR model to sample.",
     )
     parser.add_argument(
         "--volumes", type=Path, nargs="*", default=[], help="Generated TIFF volumes."
@@ -52,12 +50,9 @@ def main(argv=None):
         "--samples",
         type=positive_int,
         default=6,
-        help="Volumes to generate with --weight (default: 6).",
+        help="Volumes to generate with --run (default: 6).",
     )
     add_seed_argument(parser)
-    parser.add_argument(
-        "--guidance", type=float, help="Guidance scale (default: config/gen.yaml)."
-    )
     parser.add_argument(
         "--phases",
         type=int,
@@ -78,10 +73,9 @@ def main(argv=None):
     )
     add_out_argument(parser)
     add_device_argument(parser)
-    add_height_arguments(parser)
     args = parser.parse_args(argv)
-    if args.weight is None and not args.volumes:
-        parser.error("give --weight or --volumes.")
+    if args.run is None and not args.volumes:
+        parser.error("give --run or --volumes.")
     check_tilt(args)
 
 
@@ -91,7 +85,7 @@ def check_tilt(args):
 
     generated = [load_labels(path) for path in args.volumes]
     depths = slice(None)
-    if args.weight is not None:
+    if args.run is not None:
         volumes, depths = generate_volumes(args)
         generated += volumes
     stride = args.real_stride
@@ -123,26 +117,20 @@ def load_labels(path):
 
 
 def generate_volumes(args):
-    weight = resolve_export(args.weight).resolve()
+    weight = find_export(args.run, "lr")
     path_field("Weights", weight)
-    if args.guidance is None:
-        args.guidance = load_generation_settings().guidance
     api = LowResolutionAPI(weight, args.device)
-    options = generation_options(args)
     volumes = []
     status(f"Generating {args.samples} samples")
     for index in range(args.samples):
-        volumes.append(api.generate(seed=args.seed + index, **options).numpy())
+        volumes.append(api.generate(seed=args.seed + index).numpy())
         emit(paint(f"  sample {index + 1}/{args.samples} done", "dim"))
-    return volumes, source_depths(api, args.height_origin, len(volumes[0]))
+    return volumes, source_depths(api, len(volumes[0]))
 
 
-def source_depths(api, origin, depth):
-    """Source z pixels of depth LR voxels from origin; all of z without height."""
-    if not api.config.conditioning.height_enabled:
-        return slice(None)
-    start = round(origin)
-    return slice(start, start + round(depth * api.crop_size / api.input_size))
+def source_depths(api, depth):
+    """Source z pixels of depth LR voxels from the coating surface (row 0)."""
+    return slice(0, round(depth * api.pixels_per_voxel))
 
 
 def print_phase(phase, entry):

@@ -48,7 +48,6 @@ def estimate_memory(
     probabilities=False,
     guided=False,
     volume_input=False,
-    cfg=False,
     extra_host_bytes=0,
 ):
     region_voxels = math.prod(plan.region_shape)
@@ -64,7 +63,7 @@ def estimate_memory(
 
     buffers = FLOAT_BYTES * (BUFFER_VALUES_PER_PHASE * num_phases + BUFFER_VALUES)
     working = buffers * tile_voxels + _estimate_activations(
-        channels, num_phases, tile_voxels, volume_input, guided, cfg
+        channels, num_phases, tile_voxels, volume_input, guided
     )
     output_bytes = FLOAT_BYTES * num_phases if probabilities else 1
     host = output_bytes * output_voxels + extra_host_bytes
@@ -119,19 +118,17 @@ def get_cuda_budget(device):
     return int((free + reusable) * USABLE_FRACTION)
 
 
-def _estimate_activations(channels, num_phases, voxels, volume_input, guided, cfg):
+def _estimate_activations(channels, num_phases, voxels, volume_input, guided):
     activations = max(
         MIN_ACTIVATION_BYTES,
         ACTIVATION_VALUES_PER_CHANNEL * FLOAT_BYTES * channels * voxels,
     )
     if volume_input:
+        # The SR coarse input.
         activations += FLOAT_BYTES * (num_phases + channels) * voxels
     if guided:
-        # The anchor guide keeps the activations for its gradient, per CFG pass.
-        passes = 2 if cfg else 1
-        activations += (
-            passes * GUIDE_VALUES_PER_CHANNEL * FLOAT_BYTES * channels * voxels
-        )
+        # The DPS guide keeps the activations for its gradient.
+        activations += GUIDE_VALUES_PER_CHANNEL * FLOAT_BYTES * channels * voxels
     return activations
 
 

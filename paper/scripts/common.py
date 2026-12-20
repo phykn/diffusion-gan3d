@@ -14,13 +14,14 @@ from src.data.images import list_images, read_labels
 from src.data.phases import encode_phases
 from src.data.resize import resize_phases
 from src.device import default_device
+from src.export import read_export
 from src.stats.sections import compare_sections, section_statistics
 from src.stats.volume import spanning_fractions, tortuosity
 from src.storage import torch_save
-from src.train.selection import pick_sections
+from src.train.evaluation import pick_sections
 
-# Independent of the selection reference (seed 0), so the best step is not
-# scored on the crops that chose it.
+# Independent of the training evaluation's reference crops (seed 0), so the
+# evaluation here does not reuse the crops logged during training.
 REAL_SEED = 1
 REAL_CROPS = 128
 TILT_KEYS = ("count", "balance", "mean", "sem")
@@ -87,10 +88,14 @@ def cached(path, reuse, make):
     return value
 
 
-def archived_generators(run):
-    """Archived EMA exports of a run by step."""
+def run_generators(run, stage):
+    """The run's exported step and its EMA exports by step: the archived
+    checkpoints and generator.pt, the last EMA."""
+    final = run / "generator.pt"
+    step = int(read_export(final, stage)["step"])
     paths = sorted((run / "checkpoints").glob("generator_*.pt"))
-    return {int(path.stem.split("_")[1]): path for path in paths}
+    exports = {int(path.stem.split("_")[1]): path for path in paths}
+    return step, exports | {step: final}
 
 
 def mean_std(values):
@@ -102,7 +107,8 @@ def mean_std(values):
 
 
 def normalized(errors, noise):
-    """Mean of the errors over the real half-split errors, as selection scores."""
+    """Mean of the errors over the real half-split errors, as the training
+    evaluation's structure score."""
     return float(np.mean([v / max(n, 1e-6) for v, n in zip(errors, noise)]))
 
 
@@ -153,7 +159,7 @@ def first_image(config):
 
 def real_crops(config, patch_size):
     labels = first_image(config)[1]
-    size = config.data.crop_size
+    size = config.data.sr_size
     height, width = labels.shape
     # Preserve the published half-split normalization by drawing top then left.
     rng = np.random.RandomState(REAL_SEED)
@@ -179,6 +185,21 @@ def read_metrics(log_dir):
         row = rows.setdefault(event.step, {"step": event.step})
         row[tag] = None if math.isnan(event.value) else event.value
     return [rows[step] for step in sorted(rows)]
+
+
+def read_evaluation(log_dir):
+    """The evaluation/* scores logged at every export, one row per step."""
+    prefix = "evaluation/"
+    return [
+        {"step": row["step"]}
+        | {
+            tag[len(prefix) :]: value
+            for tag, value in row.items()
+            if tag.startswith(prefix)
+        }
+        for row in read_metrics(log_dir)
+        if prefix + "structure" in row
+    ]
 
 
 def wall_minutes(log_dir):

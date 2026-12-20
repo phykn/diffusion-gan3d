@@ -27,25 +27,13 @@ def relativistic_loss(preferred, other):
 
 
 def critic_objective(
-    adversarial,
-    real_scores,
-    fake_scores,
-    real_inputs,
-    fake_inputs,
-    r1_weight,
-    r2_weight,
-    interval,
+    adversarial, real_scores, fake_scores, real_inputs, fake_inputs, gamma
 ):
-    """Lazy R1 (reals) and R2 (fakes), scaled by the regularization interval."""
-    total = adversarial
-    r1 = total.new_zeros(())
-    r2 = total.new_zeros(())
-    if r1_weight > 0:
-        r1 = gradient_penalty(real_scores, real_inputs)
-        total = total + 0.5 * r1_weight * interval * r1
-    if r2_weight > 0:
-        r2 = gradient_penalty(fake_scores, fake_inputs)
-        total = total + 0.5 * r2_weight * interval * r2
+    """The adversarial loss plus R1 (reals) and R2 (fakes) of one weight gamma,
+    every update (R3GAN)."""
+    r1 = gradient_penalty(real_scores, real_inputs)
+    r2 = gradient_penalty(fake_scores, fake_inputs)
+    total = adversarial + 0.5 * gamma * (r1 + r2)
     return CriticObjective(adversarial, total, r1, r2)
 
 

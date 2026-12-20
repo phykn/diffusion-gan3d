@@ -93,21 +93,20 @@ def vf_profile(size, padding, vf):
 
 
 def depth_profile(geometry):
-    """Target [pore, graphite, silicon] fractions over z, as a generation vf_profile."""
+    """Target [pore, graphite, silicon] fractions over z, as a generation
+    profile target (depth 0 at z = 0, 1 at the last z)."""
     graphite = np.atleast_1d(np.asarray(geometry["graphite_vf"], dtype=float))
     silicon = np.atleast_1d(np.asarray(geometry["silicon_vf"], dtype=float))
     graphite_knots = np.linspace(0, 1, len(graphite))
     silicon_knots = np.linspace(0, 1, len(silicon))
-    heights = np.unique(np.concatenate(([0.0, 1.0], graphite_knots, silicon_knots)))
-    graphite_fractions = np.interp(heights, graphite_knots, graphite)
-    silicon_fractions = np.interp(heights, silicon_knots, silicon)
+    depths = np.unique(np.concatenate(([0.0, 1.0], graphite_knots, silicon_knots)))
+    graphite_fractions = np.interp(depths, graphite_knots, graphite)
+    silicon_fractions = np.interp(depths, silicon_knots, silicon)
     points = []
-    for height, g, s in zip(
-        heights, graphite_fractions, silicon_fractions, strict=True
-    ):
+    for depth, g, s in zip(depths, graphite_fractions, silicon_fractions, strict=True):
         g, s = round(float(g), 6), round(float(s), 6)
-        points.append([round(float(height), 6), [round(1.0 - g - s, 6), g, s]])
-    return {"axis": "z", "interpolation": "linear", "points": points}
+        points.append([round(float(depth), 6), [round(1.0 - g - s, 6), g, s]])
+    return {"interpolation": "linear", "points": points}
 
 
 def check_anode(

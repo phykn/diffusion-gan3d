@@ -84,7 +84,7 @@ def generate(cfg):
         )
     manifest = {
         "geometry": {"kind": kind, **geometry},
-        "height_axis": "z",
+        "depth_axis": "z",
         "count": count,
         "seed": seed,
         "measured": measured,

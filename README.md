@@ -32,20 +32,21 @@ python -m pip install -r requirements.txt
 
 ## Train
 
-Training has two stages. The **LR** (low-resolution) model generates volumes from noise
-at `lo_res_size` voxels per `crop_size` source pixels (64 per 128 in the default sample).
-The **SR** (super-resolution) model then refines LR volumes `sr_scale` times finer
-(64 to 128 voxels in the default sample).
+Training has two stages. The **LR** (low-resolution) model generates the structure from
+noise at `lr_size` voxels per `sr_size` source pixels (64 per 128 in the default sample).
+The **SR** (super-resolution) model then refines LR volumes to the source resolution,
+`sr_size / lr_size` times finer (an integer of 2 or more).
 
 ```bash
-python scripts/check/01_dataset.py --sample default --no-view
+python scripts/check/01_dataset.py --sample default
 python train.py default --run-dir "run/my-run"
-python scripts/check/02_generate.py --weight "run/my-run-lr" --no-view
-python scripts/check/04_hr.py --weight "run/my-run-sr" --no-view
+python scripts/check/02_generate.py --run my-run
+python scripts/check/04_hr.py --run my-run
 ```
 
 `train.py` trains LR, then SR on frozen LR volumes. `--run-dir NAME` writes `NAME-lr` and
-`NAME-sr` and skips a finished stage on rerun. Each `generator.pt` is the best scored step.
+`NAME-sr` and skips a finished stage on rerun. Each `generator.pt` holds the EMA weights
+of the last step; checkpoints keep a copy of every saved step.
 `python train.py --help` lists the flags; see also
 [Training options](scripts/README.md#training-options) and
 [Save and resume](scripts/README.md#save-and-resume).
@@ -54,9 +55,10 @@ python scripts/check/04_hr.py --weight "run/my-run-sr" --no-view
 
 A sample is one file in [config/samples/](config/samples/); copy
 [default.yaml](config/samples/default.yaml) to add one. It names folders of 2D uint8 label
-images for the `xy`, `xz`, and `yz` planes (phases `0..K-1`, phase 0 pore), the crop and
-voxel sizes, what the material looks like, and single settings to change per stage. Each
-field is described in [Sample fields](scripts/README.md#sample-fields).
+images for the `xy`, `xz`, and `yz` planes (phases `0..K-1`, phase 0 pore), the crop
+size `sr_size` and its LR size `lr_size`, and single settings to change per stage under
+`tune`. Each field is described in [Sample fields](scripts/README.md#sample-fields); how
+to prepare side images is in [Side images](scripts/README.md#side-images).
 `python train.py default --show` prints every setting of both stages.
 
 ## Web interface
@@ -68,7 +70,8 @@ python app/backend/run.py --weight "run/my-run-sr"
 ```
 
 Each request generates an LR volume with the LR model stored in the SR run
-(`--lr-weight` picks another LR export) and refines it.
+(`--lr-weight` picks another LR export) and refines it. The page shows the phase
+fractions and the pore tortuosity along z, y and x of the result.
 
 ```bash
 cd app/frontend
@@ -89,20 +92,33 @@ Open the URL Vite prints (`API_URL=http://HOST:PORT` for another backend). After
 from src.api import LowResolutionAPI, SuperResolutionAPI
 
 lr = LowResolutionAPI("run/my-run-lr")  # a run directory or its generator.pt
-labels = lr.generate(shape=(96, 64, 64), seed=1)  # uint8 phase labels
+labels = lr.generate(shape=(96, 64, 64), seed=1)  # uint8 phase labels, LR voxels
 sr = SuperResolutionAPI("run/my-run-sr")
-high = sr.refine(labels, seed=1, tile_size=128)  # (192, 128, 128) at the default 2x
+high = sr.refine(labels, seed=1)  # (192, 128, 128) at the default 2x
 ```
 
-Unset options come from [config/gen.yaml](config/gen.yaml).
-`anchors=[PlaneAnchor(labels, axis, index)]` steers generation toward a known section
-(`axis` 0, 1, 2 for `xy`, `xz`, `yz`). Set the output with `blocks` or `shape`.
-`refine` uses one block unless `tile_size` is given (`sr.default_tiling()` gives the
-training size). `generate_probs` and `refine_probs` return phase fractions;
-`estimate_memory` and `check_memory` check a request against free memory.
+LR does the structure and every condition; SR only adds resolution. Conditions act at
+generation by posterior sampling (DPS); the model never trains on them:
+
+- `anchors=[PlaneAnchor(image, plane="xz", at=10, position=None)]` follows a known
+  section: `image` is LR labels or fractions (`lr.prepare_image` turns a source-resolution
+  label image into them), `at` is its index along the plane's normal, `position` its
+  top-left corner in the plane (centered when None). Coordinates are voxels of the whole
+  volume; an image larger than the plane is an error.
+- `fractions=[...]` (one per phase, sum 1) sets the phase fractions of the volume;
+  `profile={"interpolation": "linear", "points": [[0.0, [...]], [1.0, [...]]]}` sets
+  them over depth, 0 at the coating surface and 1 at the substrate.
+- `guidance` is the strength of all of them (0 turns them off).
+- `depth_origin` places the top of the volume in the coating, in source pixels from its
+  surface (default 0); rows beyond the coating keep the depth of its nearest face.
+
+Set the output with `blocks` or `shape`. Unset `guidance` and `overlap` come from
+[config/gen.yaml](config/gen.yaml). SR tiles at the training size (`tile_size` changes
+it). `generate_probs` and `refine_probs` return phase fractions; `estimate_memory` and
+`check_memory` check a request against free memory.
 
 Generated volumes are plausible samples, not measurements of an unknown 3D specimen.
 
-Train new weights for v3 exports and checkpoints.
+Train new weights for v4 exports and checkpoints.
 
 [MIT License](LICENSE)

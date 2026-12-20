@@ -10,9 +10,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
     add_device_argument,
-    add_height_arguments,
+    add_guidance_argument,
     add_out_argument,
+    add_run_argument,
     add_seed_argument,
+    add_view_arguments,
+    find_export,
     format_phases,
     non_negative_int,
     positive_int,
@@ -21,11 +24,9 @@ from scripts.check.common import (
 )
 from src.api import SuperResolutionAPI, lr_fractions
 from src.axes import PLANES
-from src.config.io import PROJECT_ROOT
 from src.console import field, metric, path_field, section, status
 from src.data.resize import downsample
 from src.device import empty_cache
-from src.export import VERSION, read_export, resolve_export
 from src.stats.labels import phase_fractions
 from src.storage import load_probabilities, load_volume, save_probabilities, save_volume
 
@@ -34,27 +35,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Refine an LR volume with SR; the SR export carries its LR model."
     )
+    add_run_argument(parser, "sr")
     parser.add_argument(
-        "--weight",
+        "--input",
         type=Path,
-        help="SR generator.pt or run folder (default: the newest SR run in run/).",
-    )
-    source = parser.add_mutually_exclusive_group()
-    source.add_argument(
-        "--lr-weight", type=Path, help="LR export to use instead of the stored one."
-    )
-    source.add_argument(
-        "--input", type=Path, help="Existing LR label TIFF or fractional .pt."
+        help="Existing LR label TIFF or fractional .pt (default: generate one "
+        "with the LR model the SR export carries).",
     )
     add_out_argument(parser)
     add_device_argument(parser)
     add_seed_argument(parser)
-    add_height_arguments(parser)
-    parser.add_argument(
-        "--lr-guidance",
-        type=float,
-        help="LR guidance scale (default: config/gen.yaml).",
-    )
+    add_guidance_argument(parser, "LR anchors and target fractions")
     parser.add_argument(
         "--tile-size",
         type=positive_int,
@@ -65,38 +56,21 @@ def main(argv=None):
         type=non_negative_int,
         help="HR overlap (default: scale-aligned, at most 8).",
     )
-    parser.add_argument(
-        "--margin",
-        type=non_negative_int,
-        help="HR context margin (default: lcm(8, scale)).",
-    )
-    parser.add_argument(
-        "--napari", action="store_true", help="Open LR and HR as aligned 3D layers."
-    )
-    parser.add_argument(
-        "--no-view", action="store_true", help="Save results without a viewer."
-    )
+    add_view_arguments(parser)
     check_refinement(parser.parse_args(argv))
 
 
 def check_refinement(args):
     section("SR generation check")
     root = prepare_output(args, __file__)
-    weight = resolve_export(args.weight or latest_sr()).resolve()
+    weight = find_export(args.run, "sr")
     path_field("SR weights", weight)
-    sr = SuperResolutionAPI(weight, args.device, lr_weights=args.lr_weight)
-    shared = {
-        "seed": args.seed,
-        "height_origin": args.height_origin,
-        "height_extent": args.height_extent,
-    }
-    low, lr_weight = read_low_resolution(sr, args, shared)
+    sr = SuperResolutionAPI(weight, args.device)
+    low = read_low_resolution(sr, args)
     tile_size, default_overlap = sr.default_tiling(args.tile_size)
     overlap = default_overlap if args.overlap is None else args.overlap
     status(f"Refining LR {tuple(low.shape[-3:])}")
-    high = sr.refine(
-        low, tile_size=tile_size, overlap=overlap, margin=args.margin, **shared
-    )
+    high = sr.refine(low, seed=args.seed, tile_size=tile_size, overlap=overlap)
     fractional = low.ndim == 4
     low_labels = low.argmax(0) if fractional else low
     save_volume(low_labels, root / "lr.tiff")
@@ -115,20 +89,17 @@ def check_refinement(args):
     )
     report = {
         "sr_weights": str(weight),
-        "lr_weights": lr_weight,
         "input": str(args.input.resolve()) if args.input else None,
-        "lr_source_verified": not args.input and not args.lr_weight,
-        **shared,
-        "crop_size": sr.crop_size,
-        "lo_res_size": sr.lo_res_size,
-        "hi_res_size": sr.hi_res_size,
-        "source_pixels_per_hr_voxel": sr.crop_size / sr.hi_res_size,
+        "seed": args.seed,
+        "sr_size": sr.sr_size,
+        "lr_size": sr.lr_size,
+        "scale": sr.scale,
         "lr_shape": list(low.shape[-3:]),
         "hr_shape": list(high.shape),
         "tile_size": tile_size,
         "overlap": overlap,
-        "margin": sr.default_margin if args.margin is None else args.margin,
-        "lr_guidance": args.lr_guidance,
+        "margin": sr.margin,
+        "lr_guidance": args.guidance,
         "lr_phase_fractions": low_probs.mean((0, 2, 3, 4)).tolist(),
         "hr_label_phase_fractions": phase_fractions(high, sr.num_phases).tolist(),
         "hr_label_coarse_mae": coarse_error / low_probs.numel(),
@@ -146,13 +117,13 @@ def check_refinement(args):
         high.cpu(),
         sr.num_phases,
         root / "comparison.png",
-        show=not args.no_view and not args.napari,
+        show=args.view and not args.napari,
     )
-    if args.napari and not args.no_view:
+    if args.napari:
         import napari
 
         viewer = napari.Viewer()
-        scale = sr.scale_factor
+        scale = sr.scale
         viewer.add_labels(
             low_labels.cpu().numpy(),
             name="LR",
@@ -164,33 +135,19 @@ def check_refinement(args):
         napari.run()
 
 
-def latest_sr():
-    paths = (PROJECT_ROOT / "run").glob("*-sr/generator.pt")
-    for path in sorted(
-        paths, key=lambda candidate: candidate.stat().st_mtime, reverse=True
-    ):
-        try:
-            read_export(path, "sr")
-        except ValueError:
-            continue
-        return path
-    raise FileNotFoundError(f"No v{VERSION} SR export found in run/. Supply --weight.")
-
-
-def read_low_resolution(sr, args, options):
+def read_low_resolution(sr, args):
     if args.input:
         reader = (
             load_probabilities if args.input.suffix.lower() == ".pt" else load_volume
         )
-        return reader(args.input), None
-    source = str(resolve_export(args.lr_weight).resolve()) if args.lr_weight else None
-    if args.lr_guidance is None:
-        args.lr_guidance = sr.lr.settings.guidance
+        return reader(args.input)
+    if args.guidance is None:
+        args.guidance = sr.lr.settings.guidance
     status("Generating LR")
-    low = sr.lr.generate_probs(guidance=args.lr_guidance, **options)
+    low = sr.lr.generate_probs(seed=args.seed, guidance=args.guidance)
     gc.collect()
     empty_cache(sr.device)
-    return low, source
+    return low
 
 
 def comparison(low, high, phases, path, show):

@@ -69,7 +69,7 @@ def render_figures(root, out):
 
     results = read_results(root, "lr")
     run = resolve_path(results["run"])
-    best = results["best_step"]
+    step = results["step"]
     config = load_config(run / "train.yaml")
     plt.rcParams.update(
         {
@@ -83,7 +83,7 @@ def render_figures(root, out):
         }
     )
     cache = cache_dir(root, run)
-    volumes = torch.load(cache / f"step{best}.pt", weights_only=True)
+    volumes = torch.load(cache / f"step{step}.pt", weights_only=True)
     external = torch.load(cache / "anchor-external.pt", weights_only=True)
     render_training_image(config, external["crop"], out)
     render_volume(volumes[0].numpy(), out / "02-generated-volume.png")
@@ -103,7 +103,7 @@ def render_training_image(config, external_crop, out):
     rgb = np.rint(255 * np.asarray(PHASE_RGB)[labels]).astype(np.uint8)
     image = Image.fromarray(rgb, mode="RGB")
     draw = ImageDraw.Draw(image)
-    size = config.data.crop_size
+    size = config.data.sr_size
     for left, top in (ROI_POSITIONS[0], external_crop, ROI_POSITIONS[1]):
         draw.rectangle(
             (left, top, left + size - 1, top + size - 1), outline=ROI_COLOR, width=4
@@ -239,7 +239,7 @@ def show(panel, image, title=None, cmap=CMAP):
 
 
 def render_sections(volume, config, out):
-    labels = label_sections(real_crops(config, config.data.lo_res_size)).argmax(1)
+    labels = label_sections(real_crops(config, config.data.lr_size)).argmax(1)
     center = volume.shape[0] // 2
     figure, panels = plt.subplots(2, 3, figsize=(8.4, 5.8))
     for column, index in enumerate((0, 1, 2)):
@@ -256,17 +256,16 @@ def render_sections(volume, config, out):
 
 
 def render_training(results, run, burn_in, out):
-    steps = results["selection"]
+    steps = results["evaluation"]
     x = [row["step"] for row in steps]
-    best = results["best_step"]
     real = results["real"]["half_split_errors"]
     rows = read_metrics(run / "tensorboard")
     figure, panels = plt.subplots(1, 3, figsize=(12, 3.5))
 
     panel = panels[0]
     panel.plot(x, [row["structure"] for row in steps], color=SERIES[0], lw=2)
-    mark_schedule(panel, best, burn_in)
-    panel.set_title("(a) Structure score (selection)", loc="left", color=INK)
+    mark_schedule(panel, burn_in)
+    panel.set_title("(a) Structure score", loc="left", color=INK)
     panel.set_xlabel("Step")
     panel.set_ylabel("Mean error / real split error")
 
@@ -279,19 +278,19 @@ def render_training(results, run, burn_in, out):
     for color, (key, label) in zip(SERIES, names):
         values = np.asarray([row[key] for row in steps]) / max(real[key], 1e-6)
         panel.plot(x, values, color=color, lw=2, label=label)
-    mark_schedule(panel, best, burn_in)
+    mark_schedule(panel, burn_in)
     panel.legend(frameon=False, fontsize=9, labelcolor=INK)
     panel.set_title("(b) Components / real split error", loc="left", color=INK)
     panel.set_xlabel("Step")
 
-    plot_training_logits(panels[2], rows, best, burn_in, x[-1], 2000)
+    plot_training_logits(panels[2], rows, burn_in, x[-1], 2000)
     figure.tight_layout(w_pad=1.5)
     save(figure, out / "lr-training.png")
 
 
-def plot_training_logits(panel, rows, best, burn_in, last_step, tick):
+def plot_training_logits(panel, rows, burn_in, last_step, tick):
     plot_logits(panel, rows)
-    mark_schedule(panel, best, burn_in)
+    mark_schedule(panel, burn_in)
     panel.set_title("(c) Mean critic logit", loc="left", color=INK)
     panel.set_xlabel("Step")
     panel.set_xlim(0, last_step * 1.22)
@@ -323,9 +322,8 @@ def plot_logits(panel, rows):
         )
 
 
-def mark_schedule(panel, best, burn_in):
+def mark_schedule(panel, burn_in):
     panel.axvspan(0, burn_in, color="#e5e7eb", alpha=0.6, lw=0)
-    panel.axvline(best, color=MUTED, lw=1, ls="--")
     panel.grid(axis="y", color="#e5e7eb", lw=0.8)
 
 
@@ -429,44 +427,42 @@ def render_anchor(results, external, out):
 def render_sr(results, root, out):
     run = resolve_path(results["run"])
     config = load_config(run / "train.yaml")
-    best = results["best_step"]
     cache = cache_dir(root, run)
     low = torch.load(cache / "lr.pt", weights_only=True)
-    high = torch.load(cache / f"step{best}.pt", weights_only=True)
+    high = torch.load(cache / f"step{results['step']}.pt", weights_only=True)
     render_sr_training(results, run, config.burn_in.steps, out)
     render_sr_sections(low[0], high[0], config, out)
     render_volume(high[0].numpy(), out / "sr-volume.png")
 
 
 def render_sr_training(results, run, burn_in, out):
-    steps = results["selection"]
+    steps = results["evaluation"]
     x = [row["step"] for row in steps]
-    best = results["best_step"]
     figure, panels = plt.subplots(1, 3, figsize=(12, 3.5))
     for panel, key, title, label in (
         (
             panels[0],
             "structure",
-            "(a) Structure score (selection)",
+            "(a) Structure score",
             "Mean error / real split error",
         ),
         (panels[1], "lr_mse", "(b) Mismatch with LR input", "Downsampled HR vs LR MSE"),
     ):
         panel.plot(x, [row[key] for row in steps], color=SERIES[0], lw=2)
-        mark_schedule(panel, best, burn_in)
+        mark_schedule(panel, burn_in)
         panel.set_title(title, loc="left", color=INK)
         panel.set_xlabel("Step")
         panel.set_ylabel(label)
     plot_training_logits(
-        panels[2], read_metrics(run / "tensorboard"), best, burn_in, x[-1], 1000
+        panels[2], read_metrics(run / "tensorboard"), burn_in, x[-1], 1000
     )
     figure.tight_layout(w_pad=1.5)
     save(figure, out / "sr-training.png")
 
 
 def render_sr_sections(low, high, config, out):
-    labels = label_sections(real_crops(config, config.data.hi_res_size)).argmax(1)
-    scale = config.scale_factor
+    labels = label_sections(real_crops(config, config.data.sr_size)).argmax(1)
+    scale = config.data.scale
     volumes = (
         ("LR, nearest", upsample_nearest(low, scale)),
         ("LR, trilinear", upsample_linear(low, scale)),

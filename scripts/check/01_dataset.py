@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.check.common import (
     add_out_argument,
     add_seed_argument,
+    find_export,
     prepare_output,
     show_labels,
 )
@@ -19,7 +20,7 @@ from src.axes import PLANE_DIRECTIONS, PLANES, PORE_PHASE
 from src.config.sample import build_stage_configs, find_sample, load_sample
 from src.console import field, path_field, section
 from src.data.crops import CropSampler
-from src.export import export_config, read_export, resolve_export
+from src.export import export_config, read_export
 from src.train.run import training_images
 
 SAMPLES = 4
@@ -40,9 +41,10 @@ def main(argv=None):
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
-        "--weight",
+        "--run",
         type=Path,
-        help="Use the data saved with this generator.pt or run folder.",
+        help="Use the data saved with this training run (run/NAME, NAME, "
+        "NAME-lr or NAME-sr).",
     )
     source.add_argument(
         "--sample",
@@ -52,7 +54,7 @@ def main(argv=None):
     add_out_argument(parser)
     add_seed_argument(parser)
     parser.add_argument(
-        "--no-view", action="store_true", help="Save results without a viewer."
+        "--view", action="store_true", help="Show the preview in a window."
     )
     preview_dataset(parser.parse_args(argv))
 
@@ -64,17 +66,17 @@ def preview_dataset(args):
     path_field("Config", path)
     data = config.data
     planes = training_images(config)
-    sizes = {"LR": data.lo_res_size, "SR": data.hi_res_size}
+    sizes = {"LR": data.lr_size, "SR": data.sr_size}
     samplers = {
         label: {
             PLANES.index(plane): CropSampler(
-                images, data.crop_size, size, data.num_phases
+                images, data.sr_size, size, data.num_phases
             )
             for plane, images in planes.items()
         }
         for label, size in sizes.items()
     }
-    crop = data.crop_size
+    crop = data.sr_size
     for label, size in sizes.items():
         field(label, f"{crop} px -> {size}x{size} (1 cell = {crop / size:g} px)")
     for plane, images in planes.items():
@@ -90,20 +92,18 @@ def preview_dataset(args):
     output = out / "crops.png"
     fig.savefig(output, dpi=150)
     path_field("Preview", output)
-    if not args.no_view:
+    if args.view:
         plt.show()
     plt.close(fig)
 
 
 def read_source(args):
-    if args.weight is None:
+    if args.run is None:
         path = find_sample(args.sample)
         config = build_stage_configs(load_sample(path))["lr"]
         return config, path, path.stem
-    path = resolve_export(args.weight).resolve()
-    payload = torch.load(path, map_location="cpu", weights_only=True)
-    stage = "sr" if isinstance(payload, dict) and payload.get("stage") == "sr" else "lr"
-    return export_config(read_export(payload, stage)), path, path.parent.name
+    path = find_export(args.run, "lr")
+    return export_config(read_export(path, "lr")), path, path.parent.name
 
 
 def crop_figure(samplers, num_phases, seed):

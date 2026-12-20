@@ -16,11 +16,9 @@ def test_step_reports_numbers(trainer):
 
 def test_non_finite_loss_stops_without_amp(trainer, monkeypatch):
     assert not trainer.denoiser_amp
-    original = trainer.objective
 
-    def broken(*args):
-        loss, values = original(*args)
-        return loss * float("nan"), values
+    def broken(inputs, clean_probs):
+        return clean_probs.sum() * float("nan"), {}
 
     monkeypatch.setattr(trainer, "objective", broken)
     with pytest.raises(FloatingPointError, match="non-finite generator loss"):

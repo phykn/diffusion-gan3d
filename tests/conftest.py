@@ -24,18 +24,6 @@ def tiny_configs():
 
 
 @pytest.fixture(scope="session")
-def tiny_height_configs():
-    """The tiny sample with a depth gradient: height and profile conditions."""
-    sample = load_sample(TINY_DEFAULT)
-    sample["structure"] = {
-        "isotropic": False,
-        "depth_gradient": True,
-        "mirror_symmetric": False,
-    }
-    return build_stage_configs(sample)
-
-
-@pytest.fixture(scope="session")
 def random_export(tmp_path_factory):
     """Write a seeded random-init LR export of a config; memory and shapes do
     not depend on the weight values."""
@@ -79,8 +67,8 @@ def tiny_sr_run(tiny_configs, tiny_lr_run, tmp_path_factory):
 @pytest.fixture(scope="session")
 def tiny_anode(tmp_path_factory):
     """Two 64^3 simulated anodes (scripts/simul) and their tiny sample file:
-    crop 32, LR 16, SR x2, height and depth profile conditioned. The paper
-    evaluation splits the real volumes, so there are two."""
+    crop 32, LR 16, SR x2. The paper evaluation splits the real volumes, so
+    there are two."""
     from scripts.simul.src.export import generate
     from src.config.io import load_yaml
 
@@ -93,11 +81,6 @@ def tiny_anode(tmp_path_factory):
     sample["images"] = {
         plane: str(root / "data" / "slices" / str(axis))
         for axis, plane in enumerate(("xy", "xz", "yz"))
-    }
-    sample["structure"] = {
-        "isotropic": False,
-        "depth_gradient": True,
-        "mirror_symmetric": False,
     }
     path = root / "tiny_anode.yaml"
     path.write_text(yaml.safe_dump(sample), encoding="utf-8")

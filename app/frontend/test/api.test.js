@@ -2,62 +2,52 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { generateVolume, prepareImage } from '../src/api.js'
 
-const OPTIONS = { image: [[0]], axis: 0, seed: 0, blocks: [1, 1, 1], tortuosity: true }
+const OPTIONS = {
+  image: [[0]], plane: 'xy', at: 0, position: null, seed: 0, blocks: [1, 1, 1],
+  depthOrigin: 0, depthExtent: 64, guidance: 1, tortuosity: true,
+}
 
-test('generation sends a prepared boundary anchor and decodes volume metadata', async t => {
+test('generation sends the anchor, depth and targets and decodes volume metadata', async t => {
   const image = [[[0.25]], [[0.75]]]
+  const profile = { interpolation: 'linear', points: [[0, [0.4, 0.6]], [1, [0.2, 0.8]]] }
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     assert.equal(path, '/api/generate')
     assert.deepEqual(JSON.parse(options.body), {
-      anchors: [{ image, axis: 0, index: 0, position: null }],
+      anchors: [{ image, plane: 'xz', at: 3, position: [0, 4] }],
       seed: 7,
-      blocks: [2, 1, 1],
+      guidance: 0.5,
+      depth_origin: 23,
+      depth_extent: 512,
       tortuosity: true,
+      blocks: [2, 1, 1],
+      profile,
     })
     return new Response(new Uint8Array([0, 1]), { headers: {
-      'X-Volume-Shape': '2,1,1', 'X-Tortuosity': 'unavailable',
+      'X-Volume-Shape': '2,1,1', 'X-Tortuosity': '1.5,inf,unavailable',
     } })
   })
-  const result = await generateVolume({ ...OPTIONS, image, seed: 7, blocks: [2, 1, 1] })
-  assert.deepEqual(result, { shape: [2, 1, 1], values: new Uint8Array([0, 1]), tortuosity: null })
-})
-
-test('the tortuosity request flag is forwarded', async t => {
-  t.mock.method(globalThis, 'fetch', async (path, options) => {
-    assert.equal(JSON.parse(options.body).tortuosity, false)
-    return new Response(new Uint8Array([0, 0, 0, 1]), { headers: { 'X-Volume-Shape': '4,1,1' } })
+  const result = await generateVolume({
+    ...OPTIONS, image, plane: 'xz', at: 3, position: [0, 4], seed: 7, blocks: [2, 1, 1],
+    depthOrigin: 23, depthExtent: 512, guidance: 0.5, profile,
   })
-  const result = await generateVolume({ ...OPTIONS, tortuosity: false })
-  assert.equal(result.tortuosity, null)
+  assert.deepEqual(result, { shape: [2, 1, 1], values: new Uint8Array([0, 1]), tortuosity: [1.5, Infinity, null] })
 })
 
-test('a phase without a spanning path reports infinite tortuosity', async t => {
-  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array([1]), {
-    headers: { 'X-Volume-Shape': '1,1,1', 'X-Tortuosity': 'inf' },
-  }))
-  assert.equal((await generateVolume(OPTIONS)).tortuosity, Infinity)
-})
-
-test('single-block requests omit tiled geometry', async t => {
-  t.mock.method(globalThis, 'fetch', async (path, options) => {
-    assert.equal('blocks' in JSON.parse(options.body), false)
-    return new Response(new Uint8Array([0]), { headers: { 'X-Volume-Shape': '1,1,1' } })
-  })
-  await generateVolume(OPTIONS)
-})
-
-test('side-section request preserves the physical crop origin in a tiled volume', async t => {
-  const image = [[[0.25]], [[0.75]]]
+test('whole-volume fractions are sent and a skipped tortuosity is reported', async t => {
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     const body = JSON.parse(options.body)
-    assert.deepEqual(body.anchors, [{ image, axis: 2, index: 0, position: null }])
-    assert.equal(body.height_origin, 23)
-    assert.equal(body.height_extent, 512)
-    return new Response(new Uint8Array([0]), { headers: { 'X-Volume-Shape': '1,1,1' } })
+    assert.deepEqual(body.fractions, [0.3, 0.7])
+    assert.equal('blocks' in body || 'profile' in body, false)
+    return new Response(new Uint8Array([0]), { headers: { 'X-Volume-Shape': '1,1,1', 'X-Tortuosity': 'skipped' } })
   })
-  await generateVolume({
-    ...OPTIONS, image, axis: 2, blocks: [2, 2, 2], heightOrigin: 23, heightExtent: 512,
-  })
+  assert.equal((await generateVolume({ ...OPTIONS, fractions: [0.3, 0.7] })).tortuosity, 'skipped')
+})
+
+test('without the tortuosity header there is no metric', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(new Uint8Array([0]), {
+    headers: { 'X-Volume-Shape': '1,1,1' },
+  }))
+  assert.equal((await generateVolume({ ...OPTIONS, tortuosity: false })).tortuosity, null)
 })
 
 for (const shape of ['-1,-1,1', '0,1,1', '0.5,2,1', 'NaN,1,1', '1,1', '']) {

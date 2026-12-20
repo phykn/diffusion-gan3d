@@ -47,15 +47,22 @@ class Upsample3D(nn.Module):
 
 
 class Denoiser3D(nn.Module):
+    """3D U-Net from x_t to the logits of x_0.
+
+    The input convolution reads x_t, the depth encoding of every voxel row
+    (src/data/depth.py) and, for SR, the coarse LR fractions on the output
+    grid. Time and latent (and for SR the coarse corruption level) set the
+    scale and shift of every block's norms.
+    """
+
     def __init__(
         self,
         num_phases,
         channels,
         embedding_channels,
         latent_channels,
+        depth_channels,
         gradient_checkpointing,
-        height_enabled,
-        profile_enabled,
         coarse_enabled,
     ):
         super().__init__()
@@ -63,18 +70,15 @@ class Denoiser3D(nn.Module):
         self.downsample_factor = 2 ** (len(widths) - 1)
         self.gradient_checkpointing = gradient_checkpointing
         self.coarse_enabled = coarse_enabled
+        self.depth_channels = depth_channels
 
         self.time_emb = SinusoidalEmbedding(embedding_channels)
         self.time_mlp = build_embedding_mlp(embedding_channels, embedding_channels)
         self.latent_mlp = build_embedding_mlp(latent_channels, embedding_channels)
-        self.input = Conv3d(num_phases, widths[0], 3, padding=1)
-        self.profile_input = (
-            Conv3d(num_phases, widths[0], 3, padding=1, bias=False)
-            if profile_enabled
-            else None
-        )
-        self.height_input = (
-            Conv3d(1, widths[0], 3, padding=1, bias=False) if height_enabled else None
+        inputs = num_phases * (2 if coarse_enabled else 1) + depth_channels
+        self.input = Conv3d(inputs, widths[0], 3, padding=1)
+        self.corruption_mlp = (
+            build_embedding_mlp(1, embedding_channels) if coarse_enabled else None
         )
 
         make_block = partial(AdaptiveResBlock, ChannelNormSiLU3D, Conv3d)
@@ -105,119 +109,43 @@ class Denoiser3D(nn.Module):
         self.output_norm = ChannelNormSiLU3D(widths[0])
         self.output = Conv3d(widths[0], num_phases, 3, padding=1)
 
-        self.vf_mlp = None
-        if not coarse_enabled:
-            vf_last = nn.Linear(embedding_channels, embedding_channels)
-            self.vf_mlp = nn.Sequential(
-                nn.Linear(num_phases, embedding_channels), nn.SiLU(), vf_last
-            )
-            nn.init.zeros_(vf_last.weight)
-            nn.init.zeros_(vf_last.bias)
-
-        self.coarse_input = (
-            Conv3d(num_phases, widths[0], 3, padding=1, bias=False)
-            if coarse_enabled
-            else None
-        )
-        self.corruption_embedding = (
-            build_embedding_mlp(1, embedding_channels) if coarse_enabled else None
-        )
-
     def forward(self, x_current, time, latent, **conditions):
         return self.decode(self.predict_logits(x_current, time, latent, **conditions))
 
     def predict_logits(
-        self,
-        x_current,
-        time,
-        latent,
-        vf=None,
-        vf_present=None,
-        height=None,
-        profile=None,
-        profile_present=None,
-        coarse=None,
-        corruption_level=None,
+        self, x_current, time, latent, depth, coarse=None, corruption_level=None
     ):
-        if self.coarse_enabled and vf_present is not None:
-            raise ValueError("SR denoisers do not accept volume fractions.")
-        embedding = self.embed(time, latent.to(x_current), vf, vf_present)
+        """depth [B, depth_channels, D]: the encoding of each z row; coarse
+        [B, K, D, H, W] fractions in [0, 1] and corruption_level [B] for SR."""
+        batch, _, *shape = x_current.shape
+        if depth.shape != (batch, self.depth_channels, shape[0]):
+            raise ValueError("depth must hold the encoding of every z row.")
+        if self.coarse_enabled != (coarse is not None):
+            raise ValueError("SR denoisers, and only they, take coarse fractions.")
+        inputs = [
+            x_current,
+            depth.to(x_current)[..., None, None].expand(-1, -1, *shape),
+        ]
+        embedding = self.embed(time, latent.to(x_current))
         if self.coarse_enabled:
-            if profile is not None or profile_present is not None:
-                raise ValueError("SR denoisers do not accept a depth profile.")
-            if coarse is None or coarse.shape != x_current.shape:
-                raise ValueError(
-                    "SR requires coarse phase fractions on the output grid."
-                )
-        elif coarse is not None or corruption_level is not None:
-            raise ValueError("coarse conditioning requires an SR denoiser.")
-        x = self.input(x_current)
-        if self.coarse_enabled:
+            if coarse.shape != x_current.shape:
+                raise ValueError("coarse fractions must lie on the output grid.")
+            inputs.append(coarse.to(x_current).mul(2).sub(1))
             if corruption_level is None:
-                corruption_level = x_current.new_zeros(x_current.shape[0])
-            embedding = embedding + self.corruption_embedding(
-                corruption_level.to(x_current).reshape(-1, 1)
-            )
-            x = x + self.coarse_input(coarse.to(x_current).mul(2).sub(1))
-        if self.height_input is not None:
-            if height is None:
-                raise ValueError("height-conditioned denoiser requires a height field.")
-            x = x + self.height_input(height.to(x_current))
-        elif height is not None:
-            raise ValueError("height conditioning is disabled.")
-        if profile is not None:
-            x = x + self._embed_profile(x_current, profile, profile_present)
-        return self._run_unet(x, embedding)
+                corruption_level = x_current.new_zeros(batch)
+            level = corruption_level.to(x_current).reshape(-1, 1)
+            embedding = embedding + self.corruption_mlp(level)
+        return self._run_unet(self.input(torch.cat(inputs, 1)), embedding)
 
-    def predict_guided_logits(self, x_current, time, latent, guidance, **conditions):
-        if (
-            self.coarse_enabled
-            or guidance == 1.0
-            or (conditions.get("vf") is None and conditions.get("profile") is None)
-        ):
-            return self.predict_logits(x_current, time, latent, **conditions)
-        unmeasured = {
-            key: value
-            for key, value in conditions.items()
-            if key not in ("vf", "vf_present", "profile", "profile_present")
-        }
-        unconditional = self.predict_logits(x_current, time, latent, **unmeasured)
-        if guidance == 0.0:
-            return unconditional
-        conditional = self.predict_logits(x_current, time, latent, **conditions)
-        baseline = unconditional.float()
-        return baseline + guidance * (conditional.float() - baseline)
-
-    def embed(self, time, latent, vf=None, vf_present=None):
+    def embed(self, time, latent):
         time_embedding = self.time_mlp(
             self.time_emb(time.to(latent.device)).to(dtype=latent.dtype)
         )
-        embedding = (time_embedding + self.latent_mlp(latent)) * INV_SQRT_TWO
-        if vf is None:
-            return embedding
-        if self.vf_mlp is None:
-            raise ValueError("SR denoisers do not accept volume fractions.")
-        vf_embedding = self.vf_mlp(vf.to(device=latent.device, dtype=latent.dtype))
-        if vf_present is None:
-            return embedding + vf_embedding
-        vf_present = vf_present.to(device=latent.device)
-        return torch.where(vf_present[:, None], embedding + vf_embedding, embedding)
+        return (time_embedding + self.latent_mlp(latent)) * INV_SQRT_TWO
 
     @staticmethod
     def decode(logits):
         return 2.0 * logits.softmax(dim=1) - 1.0
-
-    def _embed_profile(self, x_current, profile, profile_present):
-        if self.profile_input is None:
-            raise ValueError("profile conditioning is disabled.")
-        shape = x_current.shape[-3:]
-        if profile.ndim != 3 or profile.shape[-1] != shape[0]:
-            raise ValueError("profile must match the volume depth.")
-        layers = profile.to(x_current)[..., None, None].expand(-1, -1, *shape)
-        layers = layers * 2 - 1
-        if profile_present is not None:
-            layers = layers * profile_present.to(layers).reshape(-1, 1, 1, 1, 1)
-        return self.profile_input(layers)
 
     def _run_unet(self, x, embedding):
         checkpointing = self.gradient_checkpointing and self.training

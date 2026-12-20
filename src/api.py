@@ -1,3 +1,6 @@
+"""Volume generation: LR from noise (with anchors and target fractions by DPS),
+then SR from LR to the source resolution."""
+
 import math
 from dataclasses import dataclass
 from functools import cached_property
@@ -15,13 +18,13 @@ from src.export import (
     load_denoiser,
     read_export,
 )
-from src.sampling.anchor import PlaneAnchor, TileAnchors, check_strength
-from src.sampling.conditions import LRConditions, SRConditions, make_height_plan
+from src.sampling.guidance import FractionTarget, Guidance, PlaneAnchor
+from src.sampling.inputs import DepthPlacement, TileInputs
 from src.sampling.memory import check_memory, estimate_memory
 from src.sampling.plan import (
-    TilePlan,
     check_non_negative,
     choose_sr_margin,
+    make_plan,
     parse_shape,
 )
 from src.sampling.sampler import Predictor, TileSampler
@@ -49,12 +52,11 @@ def output_shape(blocks, shape, patch, overlap):
 @dataclass(frozen=True)
 class SamplingRequest:
     sampler: TileSampler
-    plan: TilePlan
+    plan: object
     channels: int
     probabilities: bool
     guided: bool = False
-    cfg: bool = False
-    # A profile or coarse input adds a volume to the denoiser input.
+    # The SR coarse input adds a volume to the denoiser input.
     volume_input: bool = False
     extra_host_bytes: int = 0
 
@@ -69,7 +71,6 @@ class SamplingRequest:
             probabilities=self.probabilities,
             guided=self.guided,
             volume_input=self.volume_input,
-            cfg=self.cfg,
             extra_host_bytes=self.extra_host_bytes,
         )
 
@@ -89,52 +90,41 @@ def load_predictor(weights, stage, device):
 
 
 class LowResolutionAPI:
+    """LR volumes from noise. Sizes and anchor coordinates are LR voxels; depth
+    origin and extent are source pixels of the side images."""
+
     def __init__(self, weights, device=None):
         self.device = check_device(default_device() if device is None else device)
         _, self.config, self.predictor = load_predictor(weights, "lr", self.device)
         data = self.config.data
-        self.crop_size = data.crop_size
-        self.input_size = data.lo_res_size
+        self.sr_size = data.sr_size
+        self.lr_size = data.lr_size
+        self.pixels_per_voxel = self.config.pixels_per_voxel
         self.num_phases = data.num_phases
-        self.default_margin = self.predictor.model.downsample_factor
+        self.margin = self.predictor.model.downsample_factor
         self.settings = load_generation_settings()
 
     def prepare_image(self, image):
-        if image.shape != (self.crop_size, self.crop_size):
+        """Source-resolution labels [H, W] as LR phase fractions for an
+        anchor; H and W must be whole multiples of the LR voxel size."""
+        scale = round(self.pixels_per_voxel)
+        if image.ndim != 2 or any(size % scale for size in image.shape):
             raise ValueError(
-                f"image must be a {self.crop_size} x {self.crop_size} original crop."
+                f"an anchor image must be 2D labels with sides that are multiples "
+                f"of {scale} source pixels (one LR voxel)."
             )
         probs = encode_phases(image[None], self.num_phases)
-        probs = resize_phases(probs, (self.input_size,) * 2)[0]
+        probs = resize_phases(probs, tuple(size // scale for size in image.shape))[0]
         # Area resizing can round a full cell to 1 + eps; anchors require [0, 1].
         return probs.clamp_(0.0, 1.0)
 
-    def plan(
-        self,
-        *,
-        blocks=None,
-        shape=None,
-        overlap=None,
-        margin=None,
-        height_origin=0.0,
-        height_extent=None,
-    ):
-        """The tile plan of a request. margin (default: the denoiser's
-        downsample factor) is generated around the output and cropped off; on
-        the z faces only as far as the source height reaches."""
+    def plan(self, *, blocks=None, shape=None, overlap=None):
         overlap = check_non_negative(
             self.settings.overlap if overlap is None else overlap, "overlap"
         )
-        margin = self.default_margin if margin is None else margin
-        patch = self.input_size
-        return make_height_plan(
-            self.config,
-            output_shape(blocks, shape, patch, overlap),
-            patch,
-            margin,
-            overlap,
-            height_origin,
-            height_extent,
+        patch = self.lr_size
+        return make_plan(
+            output_shape(blocks, shape, patch, overlap), patch, self.margin, overlap
         )
 
     def estimate_memory(
@@ -143,47 +133,28 @@ class LowResolutionAPI:
         blocks=None,
         shape=None,
         overlap=None,
-        margin=None,
         anchors=(),
+        fractions=None,
+        profile=None,
         guidance=None,
-        anchor_strength=None,
         probabilities=False,
-        height_origin=0.0,
-        height_extent=None,
     ):
-        plan = self.plan(
-            blocks=blocks,
-            shape=shape,
-            overlap=overlap,
-            margin=margin,
-            height_origin=height_origin,
-            height_extent=height_extent,
+        plan = self.plan(blocks=blocks, shape=shape, overlap=overlap)
+        guided = self._guidance(guidance) > 0 and bool(
+            tuple(anchors) or fractions is not None or profile is not None
         )
-        guidance, strength = self._guidance(guidance, anchor_strength)
-        return self._request(
-            plan,
-            bool(tuple(anchors)) and check_strength(strength) > 0,
-            probabilities,
-            guidance not in (0.0, 1.0),
-        ).estimate
+        return self._request(plan, guided, probabilities).estimate
 
-    def _guidance(self, guidance, anchor_strength):
-        settings = self.settings
-        if guidance is None:
-            guidance = settings.guidance
-        if anchor_strength is None:
-            anchor_strength = settings.anchor_strength
-        return float(guidance), anchor_strength
+    def _guidance(self, guidance):
+        return self.settings.guidance if guidance is None else guidance
 
-    def _request(self, plan, guided, probabilities, cfg):
+    def _request(self, plan, guided, probabilities):
         return SamplingRequest(
             TileSampler(self.predictor),
             plan,
             self.config.model.generator.channels[0],
             probabilities,
             guided=guided,
-            volume_input=self.config.profile_enabled,
-            cfg=cfg,
         )
 
     def check_memory(self, estimate, storage="auto"):
@@ -192,8 +163,10 @@ class LowResolutionAPI:
     def generate(self, anchors=(), **options):
         """Labels uint8 (D, H, W) on the CPU.
 
-        guidance only acts when vf or a depth profile conditions the model;
-        at guidance 1, or without either, each step is one forward pass.
+        anchors: PlaneAnchor sections to follow. fractions: target phase
+        fractions of the whole volume; profile: target fractions over depth
+        (src/sampling/guidance.py ProfileSpec). guidance: their DPS strength
+        (config/gen.yaml when None; 0 turns it off).
         """
         return self._generate(anchors, probabilities=False, **options)
 
@@ -208,45 +181,37 @@ class LowResolutionAPI:
         probabilities,
         blocks=None,
         shape=None,
-        vf=None,
+        fractions=None,
+        profile=None,
         seed=None,
         guidance=None,
-        anchor_strength=None,
         overlap=None,
-        margin=None,
         storage="auto",
         progress=False,
-        height_origin=0.0,
-        height_extent=None,
-        vf_profile=None,
+        depth_origin=0.0,
+        depth_extent=None,
     ):
-        guidance, strength = self._guidance(guidance, anchor_strength)
-        plan = self.plan(
-            blocks=blocks,
-            shape=shape,
-            overlap=overlap,
-            margin=margin,
-            height_origin=height_origin,
-            height_extent=height_extent,
-        )
-        conditions = LRConditions(
-            self.config,
+        plan = self.plan(blocks=blocks, shape=shape, overlap=overlap)
+        depth = DepthPlacement(self.config, depth_origin, depth_extent)
+        target = None
+        if fractions is not None or profile is not None:
+            target = FractionTarget(self.num_phases, fractions, profile)
+        guide = Guidance(
             plan,
+            self.num_phases,
+            self._guidance(guidance),
             self.device,
-            vf=vf,
-            vf_profile=vf_profile,
-            height_origin=height_origin,
-            height_extent=height_extent,
+            self.predictor.diffusion,
+            anchors=tuple(anchors),
+            target=target,
+            depth=depth,
         )
-        anchors = TileAnchors(anchors, plan, self.num_phases, strength, self.device)
-        cfg = conditions.has_measured_condition and guidance not in (0.0, 1.0)
-        request = self._request(plan, anchors.is_active, probabilities, cfg)
+        request = self._request(plan, guide.is_active, probabilities)
         return request.sample(
             storage,
             seed=seed,
-            conditions=conditions,
-            guidance=guidance,
-            guide=anchors if anchors.is_active else None,
+            inputs=TileInputs(self.config, plan, self.device, depth),
+            guide=guide if guide.is_active else None,
             progress=progress,
         )
 
@@ -268,11 +233,9 @@ def lr_fractions(low, num_phases):
 
 
 class SuperResolutionAPI:
-    """HR volumes from LR ones; the SR export carries the LR model it refines.
-
-    tile_size, overlap and margin are HR voxels. Without tile_size the whole
-    volume is one tile.
-    """
+    """Source-resolution volumes from LR ones; the SR export carries the LR
+    model it refines. tile_size and overlap are HR voxels; tiles default to
+    the training size."""
 
     def __init__(self, weights, device=None, lr_weights=None):
         self.device = check_device(default_device() if device is None else device)
@@ -280,12 +243,11 @@ class SuperResolutionAPI:
             weights, "sr", self.device
         )
         data = self.config.data
-        self.crop_size = data.crop_size
-        self.lo_res_size = data.lo_res_size
-        self.hi_res_size = data.hi_res_size
-        self.scale_factor = self.config.scale_factor
+        self.sr_size = data.sr_size
+        self.lr_size = data.lr_size
+        self.scale = data.scale
         self.num_phases = data.num_phases
-        self.default_margin = choose_sr_margin(self.scale_factor)
+        self.margin = choose_sr_margin(self.scale)
         self.lr = LowResolutionAPI(
             payload["lr"] if lr_weights is None else lr_weights, self.device
         )
@@ -294,75 +256,31 @@ class SuperResolutionAPI:
     def default_tiling(self, tile_size=None):
         """HR tile edge (default: the training size) and its overlap, aligned to
         the scale and at most 8."""
-        scale = self.scale_factor
-        tile_size = self.hi_res_size if tile_size is None else tile_size
+        scale = self.scale
+        tile_size = self.sr_size if tile_size is None else tile_size
         if type(tile_size) is not int or tile_size < scale or tile_size % scale:
             raise ValueError(f"tile_size must be a positive multiple of {scale}.")
         return tile_size, min(8 // scale, (tile_size - 1) // (2 * scale)) * scale
 
-    def plan(
-        self,
-        low_shape,
-        *,
-        tile_size=None,
-        overlap=None,
-        margin=None,
-        height_origin=0.0,
-        height_extent=None,
-    ):
-        scale = self.scale_factor
+    def plan(self, low_shape, *, tile_size=None, overlap=None):
+        scale = self.scale
         shape = tuple(n * scale for n in parse_shape(low_shape, "low shape"))
-        margin = check_non_negative(
-            self.default_margin if margin is None else margin, "margin"
+        tile_size, default_overlap = self.default_tiling(tile_size)
+        overlap = check_non_negative(
+            default_overlap if overlap is None else overlap, "overlap"
         )
-        if margin % scale:
-            raise ValueError(f"margin must be a multiple of the LR/HR scale ({scale}).")
-        if tile_size is None:
-            overlap = check_non_negative(0 if overlap is None else overlap, "overlap")
-            tile_size = shape
-        else:
-            tile_size, default_overlap = self.default_tiling(tile_size)
-            overlap = check_non_negative(
-                default_overlap if overlap is None else overlap, "overlap"
-            )
-            if 2 * overlap % scale:
-                raise ValueError(
-                    f"2 * overlap must be a multiple of the scale ({scale})."
-                )
-        return make_height_plan(
-            self.config,
-            shape,
-            tile_size,
-            margin,
-            overlap,
-            height_origin,
-            height_extent,
-            step=scale,
-        )
+        if 2 * overlap % scale:
+            raise ValueError(f"2 * overlap must be a multiple of the scale ({scale}).")
+        return make_plan(shape, tile_size, self.margin, overlap)
 
     def estimate_memory(
-        self,
-        low_shape,
-        *,
-        tile_size=None,
-        overlap=None,
-        margin=None,
-        probabilities=False,
-        height_origin=0.0,
-        height_extent=None,
+        self, low_shape, *, tile_size=None, overlap=None, probabilities=False
     ):
-        plan = self.plan(
-            low_shape,
-            tile_size=tile_size,
-            overlap=overlap,
-            margin=margin,
-            height_origin=height_origin,
-            height_extent=height_extent,
-        )
+        plan = self.plan(low_shape, tile_size=tile_size, overlap=overlap)
         return self._request(plan, probabilities).estimate
 
     def _request(self, plan, probabilities):
-        scale = self.scale_factor
+        scale = self.scale
         low = math.prod(n // scale for n in plan.output_shape)
         padded = math.prod(n // scale for n in plan.region_shape)
         return SamplingRequest(
@@ -394,30 +312,15 @@ class SuperResolutionAPI:
         seed=None,
         tile_size=None,
         overlap=None,
-        margin=None,
         storage="auto",
-        height_origin=0.0,
-        height_extent=None,
+        progress=False,
+        depth_origin=0.0,
+        depth_extent=None,
     ):
         probs = lr_fractions(low, self.num_phases)
-        plan = self.plan(
-            probs.shape[1:],
-            tile_size=tile_size,
-            overlap=overlap,
-            margin=margin,
-            height_origin=height_origin,
-            height_extent=height_extent,
-        )
-        conditions = SRConditions(
-            self.config,
-            plan,
-            probs,
-            self.device,
-            height_origin=height_origin,
-            height_extent=height_extent,
-        )
+        plan = self.plan(probs.shape[1:], tile_size=tile_size, overlap=overlap)
+        depth = DepthPlacement(self.config, depth_origin, depth_extent)
+        inputs = TileInputs(self.config, plan, self.device, depth, low=probs)
         return self._request(plan, probabilities).sample(
-            storage,
-            seed=seed,
-            conditions=conditions,
+            storage, seed=seed, inputs=inputs, progress=progress
         )

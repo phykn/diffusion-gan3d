@@ -39,7 +39,7 @@ def test_config_can_raise_limits_without_changing_request_classes(tmp_path):
 
 def test_phase_ids_keep_the_uint8_contract():
     with pytest.raises(ValidationError):
-        GenerateRequest(anchors=[{"image": [[256]], "axis": 0, "index": 0}])
+        GenerateRequest(anchors=[{"image": [[256]]}])
 
 
 @pytest.mark.parametrize(
@@ -49,8 +49,8 @@ def test_phase_ids_keep_the_uint8_contract():
         {"overlap": 2.0},
         {"progress": True},
         {"include_metrics": True},
-        {"anchors": [{"image": [[0]], "axis": True, "index": 0}]},
-        {"anchors": [{"image": [[0]], "axis": 0, "index": "0"}]},
+        {"anchors": [{"image": [[0]], "at": True}]},
+        {"anchors": [{"image": [[0]], "at": "0"}]},
     ],
 )
 def test_generate_request_rejects_coerced_or_unknown_fields(values):

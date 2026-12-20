@@ -12,7 +12,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
     add_generation_arguments,
-    generation_options,
     middle_slices,
     non_negative_int,
     prepare_check,
@@ -23,6 +22,7 @@ from scripts.check.common import (
     write_json,
 )
 from src.api import LowResolutionAPI, PlaneAnchor
+from src.axes import PLANES
 from src.console import field, metric, path_field, section, status
 from src.data.images import read_labels
 from src.stats.anchor import (
@@ -45,13 +45,12 @@ def parse_args(argv):
         description="Guide an LR sample with anchor planes: sections of a "
         "generated reference, or one boundary plane from a real image."
     )
-    add_generation_arguments(parser, anchors=True, origin_default=None)
+    add_generation_arguments(parser)
     parser.add_argument(
-        "--axis",
-        type=int,
-        choices=(0, 1, 2),
-        default=0,
-        help="Anchor plane: 0=xy, 1=xz, 2=yz (default: 0).",
+        "--plane",
+        choices=PLANES,
+        default="xy",
+        help="Anchor plane (default: xy).",
     )
     parser.add_argument(
         "--count",
@@ -71,6 +70,8 @@ def parse_args(argv):
         help="Boundary plane of --anchor (default: start).",
     )
     args = parser.parse_args(argv)
+    args.axis = PLANES.index(args.plane)
+    args.depth_origin = 0.0
     if args.side is not None and args.anchor is None:
         parser.error("--side needs --anchor.")
     if args.anchor is not None:
@@ -84,10 +85,10 @@ def check_anchors(args, parser):
     api = LowResolutionAPI(args.weight, args.device)
     anchors, indices, target, labels, source = build_anchors(args, api, parser)
     if indices:
-        field("Strength", f"{args.anchor_strength:.2f}")
-    options = generation_options(args) | {"seed": args.seed + 1}
+        field("Guidance", f"{args.guidance:.2f}")
+    options = {"seed": args.seed + 1, "depth_origin": args.depth_origin}
     status("Generating anchored sample")
-    generated = api.generate(anchors, anchor_strength=args.anchor_strength, **options)
+    generated = api.generate(anchors, guidance=args.guidance, **options)
     # The same noise without anchors shows what the anchors changed.
     baseline = api.generate(**options)
     save_results(generated, args, api.num_phases)
@@ -101,9 +102,9 @@ def check_anchors(args, parser):
     section("Quality")
     metric("Anchor match", format_percent(match))
     report = {
-        "axis": args.axis,
+        "plane": args.plane,
         "indices": list(indices),
-        "anchor_strength": args.anchor_strength,
+        "guidance": args.guidance,
         "anchor": source,
         "side": args.side,
         "anchor_match": match,
@@ -121,7 +122,7 @@ def check_anchors(args, parser):
         report["boundary"] = dataclasses.asdict(boundary)
     print_anchor_effect(smoothness, profile, "anchor" if labels is None else "boundary")
     path_field("Report", write_json(args.out / "anchor.json", report))
-    show_view = not args.no_view and not args.napari
+    show_view = args.view and not args.napari
     if labels is not None:
         render_strip(
             generated,
@@ -134,55 +135,55 @@ def check_anchors(args, parser):
         )
     elif show_view:
         show_result(generated, target, indices, args.axis, api.num_phases)
-    if args.napari and not args.no_view:
+    if args.napari:
         show_napari(generated)
 
 
 def build_anchors(args, api, parser):
-    patch = api.input_size
+    patch = api.lr_size
     if args.anchor is None:
-        count = args.count if args.anchor_strength > 0 else 0
+        count = args.count if args.guidance > 0 else 0
         if count > patch:
             parser.error(f"--count must be at most {patch}.")
         status("Generating reference")
-        reference = api.generate(seed=args.seed, **generation_options(args))
+        reference = api.generate(seed=args.seed)
         sections = reference.movedim(args.axis, 0)
         indices = select_indices(sections.shape[0], count)
-        anchors = [PlaneAnchor(sections[index], args.axis, index) for index in indices]
-        field("Anchors", f"{len(indices)} planes on axis {args.axis}")
+        anchors = [
+            PlaneAnchor(sections[index], plane=args.plane, at=index)
+            for index in indices
+        ]
+        field("Anchors", f"{len(indices)} {args.plane} planes")
         target, labels, source = reference, None, None
     else:
         index = 0 if args.side == "start" else patch - 1
-        image, crop, height = load_anchor_image(args.anchor, api)
-        # A real xz/yz image fixes its own depth unless the options set it.
-        if api.config.conditioning.height_enabled and args.axis in (1, 2):
-            if args.height_origin is None:
-                args.height_origin = float(crop[0])
-            if args.height_extent is None:
-                args.height_extent = float(height)
+        image, crop = load_anchor_image(args.anchor, api)
+        # A real xz/yz image puts the volume at the depth of its crop.
+        if args.axis != 0:
+            args.depth_origin = float(crop[0])
         indices = (index,)
-        anchors = [PlaneAnchor(image, args.axis, index)]
+        anchors = [PlaneAnchor(image, plane=args.plane, at=index)]
         labels = image.argmax(0)
         source = {"path": str(args.anchor.resolve()), "crop": list(crop)}
         field(
             "Anchor",
             f"{args.anchor.resolve()}, crop {crop} -> input {patch} x {patch}",
         )
-        field("Boundary", f"axis {args.axis}, {args.side} plane {index}")
+        field("Boundary", f"{args.plane}, {args.side} plane {index}")
         target = None
     return anchors, indices, target, labels, source
 
 
 def load_anchor_image(path, api):
-    """Center crop, resized to the LR grid; also the crop and image height."""
+    """Center crop of one training patch, resized to the LR grid, and the crop."""
     values = read_labels(path)
     height, width = values.shape
-    size = api.crop_size
+    size = api.sr_size
     if height < size or width < size:
         raise ValueError(f"anchor image must contain a {size} x {size} crop.")
     top, left = (height - size) // 2, (width - size) // 2
     crop = torch.from_numpy(values[top : top + size, left : left + size].copy())
-    return api.prepare_image(crop.long()), (top, left, size, size), height
+    return api.prepare_image(crop.long()), (top, left, size, size)
 
 
 def select_indices(size, count):
@@ -295,7 +296,7 @@ def show_result(vol, target, indices, axis, num_phases):
     score_label = "anchor" if indices else "reference center"
     fig.suptitle(
         f"{mode} · {score_label} {100 * accuracy:.1f}% matched\n"
-        f"{len(indices)} planes · axis {axis} · slice {index}"
+        f"{len(indices)} {PLANES[axis]} planes · slice {index}"
     )
     fig.tight_layout(rect=(0, 0, 1, 0.93))
     plt.show()
@@ -317,9 +318,9 @@ def render_strip(volume, anchor, axis, side, num_phases, output, show):
     distances += (last,)
     images = (anchor,) + tuple(slices[distance] for distance in distances)
     index = 0 if side == "start" else last
-    titles = (f"Condition input (target)\naxis {axis}, index {index}",) + tuple(
+    titles = (f"Condition input (target)\n{PLANES[axis]}, index {index}",) + tuple(
         (
-            f"Generated output\naxis {axis}, index {index}"
+            f"Generated output\n{PLANES[axis]}, index {index}"
             if distance == 0
             else f"Generated d={distance}"
         )

@@ -27,14 +27,25 @@ export async function prepareImage(image, signal) {
   return prepared.image
 }
 
+function readTortuosity(header) {
+  if (!header) return null
+  if (header === 'skipped') return 'skipped'
+  const values = header.split(',').map(value => value === 'inf' ? Infinity : Number(value))
+  return values.length === 3 ? values.map(value => value > 0 ? value : null) : null
+}
+
 export async function generateVolume(options, signal) {
-  const { image, axis, seed, blocks, heightOrigin, heightExtent, tortuosity } = options
-  const payload = { anchors: [{ image, axis, index: 0, position: null }], seed, tortuosity }
-  if (blocks.some(count => count > 1)) payload.blocks = blocks
-  if (heightOrigin !== undefined) {
-    payload.height_origin = heightOrigin
-    payload.height_extent = heightExtent
+  const {
+    image, plane, at, position, seed, blocks, depthOrigin, depthExtent,
+    fractions, profile, guidance, tortuosity,
+  } = options
+  const payload = {
+    anchors: [{ image, plane, at, position }], seed, guidance, depth_origin: depthOrigin, tortuosity,
   }
+  if (blocks.some(count => count > 1)) payload.blocks = blocks
+  if (depthExtent != null) payload.depth_extent = depthExtent
+  if (fractions) payload.fractions = fractions
+  if (profile) payload.profile = profile
   const response = await request('/api/generate', signal, payload)
   const shape = (response.headers.get('X-Volume-Shape') ?? '').split(',').map(Number)
   const size = shape.reduce((product, count) => product * count, 1)
@@ -43,8 +54,5 @@ export async function generateVolume(options, signal) {
   }
   const values = new Uint8Array(await response.arrayBuffer())
   if (values.length !== size) throw new Error('The returned volume size does not match its header.')
-
-  const header = response.headers.get('X-Tortuosity')?.trim()
-  const factor = header ? Number(header) : NaN
-  return { shape, values, tortuosity: header === 'inf' ? Infinity : Number.isFinite(factor) ? factor : null }
+  return { shape, values, tortuosity: readTortuosity(response.headers.get('X-Tortuosity')?.trim()) }
 }

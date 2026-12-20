@@ -7,11 +7,15 @@ const renderer = createRenderer({
   createComment: () => ({}), insert() {}, remove() {},
   parentNode: () => null, nextSibling: () => null,
 })
+const HEALTH = {
+  crop_size: 1, lr_size: 16, overlap: 4, guidance: 1, num_phases: 2, depth_extent: 768,
+  max_axis_blocks: 4, pore_phase: 0,
+}
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
 async function mount(t, respond, health = {}) {
   t.mock.method(globalThis, 'fetch', async (path, options) => {
-    if (path === '/api/health') return Response.json({ crop_size: 1, num_phases: 2, max_axis_blocks: 4, pore_phase: 0, ...health })
+    if (path === '/api/health') return Response.json({ ...HEALTH, ...health })
     if (path === '/api/prepare') {
       assert.deepEqual(JSON.parse(options.body).image, [[1]])
       return Response.json({ image: [[[0]], [[1]]] })
@@ -42,15 +46,9 @@ test('publish one complete volume result and clear busy state', async t => {
   await state.generate()
   assert.deepEqual(state.result.value.shape, [1, 1, 1])
   assert.deepEqual(state.result.value.values, new Uint8Array([1]))
-  assert.equal(state.result.value.porosity, 0)
+  assert.deepEqual(state.result.value.fractions, [0, 1])
   assert.equal(state.busy.value, false)
   assert.equal(state.error.value, '')
-})
-
-test('porosity counts the pore phase the server reports', async t => {
-  const { state } = await mount(t, async () => volume(), { pore_phase: 1 })
-  await state.generate()
-  assert.equal(state.result.value.porosity, 1)
 })
 
 test('input changes discard a pending generation without leaving busy set', async t => {
@@ -81,33 +79,56 @@ test('unmount cancels pending network work and prevents publication', async t =>
   assert.equal(state.error.value, '')
 })
 
-test('height-conditioned sections send source geometry', async t => {
+test('side sections set the depth from the crop; XY uses the depth inputs', async t => {
   let body
   const { state } = await mount(t, async options => {
     body = JSON.parse(options.body)
     return volume()
-  }, { height_enabled: true, height_extent: 768 })
-  assert.equal(state.axis.value, 1)
-  assert.equal(state.heightExtent.value, 768)
-  await state.generate()
-  assert.equal(body.anchors[0].axis, 1)
-  assert.equal(body.height_origin, 23)
-  assert.equal(body.height_extent, 512)
-  state.axis.value = 0
-  state.heightOrigin.value = 10
+  })
+  assert.equal(state.depthExtent.value, 768)
+  state.plane.value = 'xz'
+  state.at.value = 5
+  state.blocks.value = [1, 1, 2]
   await nextTick()
   await state.generate()
-  assert.equal(body.anchors[0].axis, 0)
-  assert.equal(body.height_origin, 10)
-  assert.equal(body.height_extent, 768)
+  assert.deepEqual(body.anchors[0].position, [0, 4])
+  assert.equal(body.anchors[0].at, 5)
+  assert.equal(body.depth_origin, 23)
+  assert.equal(body.depth_extent, 512)
+  state.plane.value = 'xy'
+  state.depthOrigin.value = 10
+  await nextTick()
+  await state.generate()
+  assert.equal(body.anchors[0].position, null)
+  assert.equal(body.depth_origin, 10)
+  assert.equal(body.depth_extent, 768)
 })
 
-test('XY sections require an explicit Z extent when the model has mixed heights', async t => {
-  const { state } = await mount(t, () => { throw new Error('must not generate') }, { height_enabled: true })
-  state.axis.value = 0
+test('targets are validated before generation and sent with guidance', async t => {
+  let body
+  const { state } = await mount(t, async options => {
+    body = JSON.parse(options.body)
+    return volume()
+  })
+  assert.deepEqual(state.fractions.value, [0.5, 0.5])
+  state.target.value = 'profile'
+  state.profileText.value = '0 0.5 0.4'
   await nextTick()
   await state.generate()
-  assert.match(state.error.value, /full Z extent/)
+  assert.match(state.error.value, /sum to 1/)
+  assert.equal(body, undefined)
+  state.profileText.value = '0 0.5 0.5\n1 0.2 0.8'
+  state.guidance.value = 0
+  await nextTick()
+  await state.generate()
+  assert.deepEqual(body.profile, { interpolation: 'linear', points: [[0, [0.5, 0.5]], [1, [0.2, 0.8]]] })
+  assert.equal(body.guidance, 0)
+})
+
+test('XY sections require a depth extent when the model has none', async t => {
+  const { state } = await mount(t, () => { throw new Error('must not generate') }, { depth_extent: null })
+  await state.generate()
+  assert.match(state.error.value, /depth extent/)
 })
 
 test('health checks retry until the server answers and report the outage', async t => {
@@ -117,7 +138,7 @@ test('health checks retry until the server answers and report the outage', async
     assert.equal(path, '/api/health')
     attempts += 1
     if (attempts < 3) throw new TypeError('connection refused')
-    return Response.json({ crop_size: 1, num_phases: 2, max_axis_blocks: 4, pore_phase: 0 })
+    return Response.json(HEALTH)
   })
   let state
   const app = renderer.createApp({

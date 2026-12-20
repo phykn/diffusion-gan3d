@@ -10,7 +10,7 @@ from src.axes import PLANES
 from src.config.io import PROJECT_ROOT, load_generation_settings
 from src.console import path_field
 from src.device import default_device
-from src.export import resolve_export
+from src.export import VERSION, read_export, resolve_export
 from src.storage import save_volume
 
 DIFF_CMAP = ListedColormap(("#f7f7f7", "#e63946"))
@@ -65,68 +65,80 @@ def add_out_argument(parser):
 
 def add_view_arguments(parser):
     parser.add_argument(
+        "--view", action="store_true", help="Show the result in a slice viewer."
+    )
+    parser.add_argument(
         "--napari", action="store_true", help="Show the 3D phase volume in Napari."
     )
-    parser.add_argument(
-        "--no-view", action="store_true", help="Save results without a viewer."
-    )
 
 
-def add_height_arguments(parser, origin_default=0.0):
-    text = "Output z origin in source pixels"
-    if origin_default is None:
-        text += "; real xz/yz crops infer it when omitted."
-    else:
-        text += f" (default: {origin_default:g})."
+def add_run_argument(parser, stage):
     parser.add_argument(
-        "--height-origin", type=float, default=origin_default, help=text
-    )
-    parser.add_argument(
-        "--height-extent", type=float, help="Full source z extent in pixels."
-    )
-
-
-def add_generation_arguments(parser, *, anchors=False, origin_default=0.0):
-    """Flags shared by the LR checks; unset guidance comes from config/gen.yaml."""
-    parser.add_argument(
-        "--weight",
+        "--run",
         type=Path,
-        required=True,
-        help="LR generator.pt or its run folder.",
+        help=f"Training run: run/NAME, NAME, NAME-lr or NAME-sr; its {stage.upper()} "
+        "export is used (default: the newest run in run/).",
     )
-    add_seed_argument(parser)
+
+
+def add_guidance_argument(parser, what="anchors and target fractions"):
     parser.add_argument(
         "--guidance",
-        type=float,
-        help="Classifier-free guidance scale (default: config/gen.yaml).",
+        type=non_negative_float,
+        help=f"DPS strength toward {what}; 0 turns it off (default: config/gen.yaml).",
     )
-    if anchors:
-        parser.add_argument(
-            "--anchor-strength",
-            type=non_negative_float,
-            help="Anchor guide step scale; 0 ignores anchors "
-            "(default: config/gen.yaml).",
-        )
+
+
+def add_generation_arguments(parser, *, guidance=True):
+    """Flags shared by the LR checks."""
+    add_run_argument(parser, "lr")
+    add_seed_argument(parser)
+    if guidance:
+        add_guidance_argument(parser)
     add_out_argument(parser)
     add_view_arguments(parser)
     add_device_argument(parser)
-    add_height_arguments(parser, origin_default)
 
 
-def generation_options(args):
-    options = {"guidance": args.guidance}
-    origin, extent = args.height_origin, args.height_extent
-    if origin not in (None, 0) or extent is not None:
-        options["height_origin"] = 0.0 if origin is None else origin
-        options["height_extent"] = extent
-    return options
+def find_export(run, stage):
+    """generator.pt of a run's stage: run is a run folder or its name (NAME,
+    NAME-lr, NAME-sr, also under run/), or None for the newest such export."""
+    if run is None:
+        return newest_export(stage)
+    path = Path(run).expanduser()
+    if not path.exists() and not path.is_absolute():
+        path = PROJECT_ROOT / "run" / path
+    if path.is_file():
+        return resolve_export(path).resolve()
+    name = path.name
+    for suffix in ("-lr", "-sr"):
+        name = name.removesuffix(suffix)
+    folder = path.with_name(f"{name}-{stage}")
+    try:
+        read_export(folder, stage)
+    except (FileNotFoundError, ValueError) as error:
+        raise SystemExit(
+            f"no {stage.upper()} export for --run {run}: {error}"
+        ) from None
+    return resolve_export(folder).resolve()
+
+
+def newest_export(stage):
+    paths = (PROJECT_ROOT / "run").glob(f"*-{stage}/generator.pt")
+    for path in sorted(paths, key=lambda path: path.stat().st_mtime, reverse=True):
+        try:
+            read_export(path, stage)
+        except ValueError:
+            continue
+        return path.resolve()
+    raise SystemExit(f"no v{VERSION} {stage.upper()} export found in run/; give --run.")
 
 
 # Results -----------------------------------------------------------------
 
 
 def prepare_output(args, script):
-    if getattr(args, "no_view", False):
+    if not getattr(args, "view", False):
         plt.switch_backend("Agg")
     if args.out is None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
@@ -137,15 +149,15 @@ def prepare_output(args, script):
     return args.out
 
 
-def prepare_check(args, script):
+def prepare_check(args, script, stage="lr"):
+    """The results folder, the export (args.weight) and config/gen.yaml, with
+    unset --guidance taken from it."""
     prepare_output(args, script)
-    args.weight = resolve_export(args.weight).resolve()
+    args.weight = find_export(args.run, stage)
     path_field("Weights", args.weight)
     settings = load_generation_settings()
-    if args.guidance is None:
+    if getattr(args, "guidance", False) is None:
         args.guidance = settings.guidance
-    if hasattr(args, "anchor_strength") and args.anchor_strength is None:
-        args.anchor_strength = settings.anchor_strength
     return settings
 
 
@@ -232,10 +244,8 @@ def show_napari(volume, name="Generated output"):
 
 
 def show(volume, args, num_phases, title):
-    """The viewer the flags ask for; nothing with --no-view."""
-    if args.no_view:
-        return
+    """The viewer the flags ask for; none by default."""
     if args.napari:
         show_napari(volume)
-    else:
+    elif args.view:
         show_slices(volume, num_phases, title)

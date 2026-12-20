@@ -11,7 +11,6 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from paper.scripts.common import (
     TILT_KEYS,
-    archived_generators,
     cache_dir,
     cached,
     connectivity,
@@ -21,11 +20,14 @@ from paper.scripts.common import (
     load_config,
     mean_std,
     parse_args,
+    read_evaluation,
     real_crops,
+    run_generators,
     wall_minutes,
 )
 from src.api import LowResolutionAPI, PlaneAnchor
-from src.config.io import load_generation_settings, load_yaml, shorten_path
+from src.axes import PLANES
+from src.config.io import load_generation_settings, shorten_path
 from src.data.phases import encode_phases
 from src.data.resize import resize_phases
 from src.stats.anchor import measure_boundaries, measure_slice_smoothness
@@ -40,7 +42,8 @@ from src.stats.volume import (
 )
 
 DESCRIPTION = (
-    "Evaluate one run's LR stage for the paper: structure, selection and anchors. "
+    "Evaluate one run's LR stage for the paper: structure over the exported "
+    "steps and anchors. "
     "Writes lr-results.json to --out and caches the generated volumes in its "
     "cache/; --reuse recomputes the metrics from them without sampling."
 )
@@ -72,41 +75,36 @@ def evaluate(args):
     budget = SMOKE if args.smoke else FULL
     config = load_config(run / "train.yaml")
     settings = load_generation_settings()
-    scores = load_yaml(run / "selection" / "scores.yaml")
-    best = int(scores["best_step"])
+    final, weights = run_generators(run, "lr")
     cache = cache_dir(args.out, run, args.smoke)
 
-    real_labels = label_sections(real_crops(config, config.data.lo_res_size))
+    real_labels = label_sections(real_crops(config, config.data.lr_size))
     noise = section_errors(real_labels[0::2], real_labels[1::2])
     reference = section_statistics(real_labels)
-    weights = {best: run / "generator.pt"} | archived_generators(run)
     source = first_image(config)[1]
 
     results = {
         "run": shorten_path(run),
-        "best_step": best,
+        "step": final,
         "training_minutes": wall_minutes(run / "tensorboard"),
         "guidance": settings.guidance,
-        "anchor_strength": settings.anchor_strength,
         "real": real_summary(real_labels, noise)
         | {"tilt_phase1": real_tilt(source, config)},
-        "selection": scores["steps"],
+        "evaluation": read_evaluation(run / "tensorboard"),
         "steps": {},
     }
     for step, weight in sorted(weights.items()):
         volumes = cached(
             cache / f"step{step}.pt",
             args.reuse,
-            lambda: generate_samples(
-                weight, args.device, budget.samples, settings.guidance
-            ),
+            lambda: generate_samples(weight, args.device, budget.samples),
         )
         print(f"step {step}: {len(volumes)} volumes")
         results["steps"][str(step)] = volume_summary(
-            volumes, real_labels, reference, noise, full=step == best
+            volumes, real_labels, reference, noise, full=step == final
         )
 
-    api = LowResolutionAPI(weights[best], args.device)
+    api = LowResolutionAPI(weights[final], args.device)
     results["anchor"] = anchor_experiments(
         api, settings, source, budget, cache, args.reuse
     )
@@ -115,15 +113,15 @@ def evaluate(args):
     print(f"Results: {output}")
 
 
-def generate_samples(weights, device, count, guidance):
+def generate_samples(weights, device, count):
     model = LowResolutionAPI(weights, device)
-    return [model.generate(seed=seed, guidance=guidance) for seed in range(count)]
+    return [model.generate(seed=seed) for seed in range(count)]
 
 
 def external_anchor(api, source, crop):
     """The external crop of the training image on the LR grid, as uint8 labels."""
     left, top = crop
-    size = api.crop_size
+    size = api.sr_size
     labels = torch.tensor(source[top : top + size, left : left + size]).long()
     image = api.prepare_image(labels)
     return label_sections(image[None])[0].argmax(0).to(torch.uint8)
@@ -132,7 +130,7 @@ def external_anchor(api, source, crop):
 def real_tilt(source, config):
     """Solid tilt balance of the whole training image on the LR grid."""
     data = config.data
-    shape = tuple(n * data.lo_res_size // data.crop_size for n in source.shape)
+    shape = tuple(n * data.lr_size // data.sr_size for n in source.shape)
     labels = torch.tensor(source).long()[None]
     probs = resize_phases(encode_phases(labels, data.num_phases), shape)
     labels = label_sections(probs)[0].argmax(0).numpy()
@@ -253,21 +251,18 @@ def plane_metrics(anchored, baseline, plane, axis, index, reference=None):
 
 
 def anchor_experiments(api, settings, source, budget, cache, reuse):
-    size = api.input_size
+    size = api.lr_size
     center = size // 2
-    strength = settings.anchor_strength
     guidance = settings.guidance
 
     def anchored_pair(seed, anchors):
         # The same seed gives the same noise, so the baseline shows what the
         # anchors changed.
-        anchored = api.generate(
-            anchors, seed=seed, anchor_strength=strength, guidance=guidance
-        )
-        return anchored, api.generate(seed=seed, guidance=guidance)
+        anchored = api.generate(anchors, seed=seed, guidance=guidance)
+        return anchored, api.generate(seed=seed)
 
     def reference(seed):
-        return api.generate(seed=REFERENCE_OFFSET + seed, guidance=guidance)
+        return api.generate(seed=REFERENCE_OFFSET + seed)
 
     def internal():
         rows = []
@@ -276,7 +271,7 @@ def anchor_experiments(api, settings, source, budget, cache, reuse):
             for axis in range(3):
                 plane = ref.movedim(axis, 0)[center]
                 anchored, baseline = anchored_pair(
-                    seed, (PlaneAnchor(image=plane, axis=axis, index=center),)
+                    seed, (PlaneAnchor(image=plane, plane=PLANES[axis], at=center),)
                 )
                 rows.append(
                     {
@@ -296,7 +291,7 @@ def anchor_experiments(api, settings, source, budget, cache, reuse):
         for seed in budget.anchor_seeds:
             for index in (center, 0):
                 anchored, baseline = anchored_pair(
-                    seed, (PlaneAnchor(image=plane, axis=0, index=index),)
+                    seed, (PlaneAnchor(image=plane, plane="xy", at=index),)
                 )
                 rows.append(
                     {
@@ -316,15 +311,10 @@ def anchor_experiments(api, settings, source, budget, cache, reuse):
             for count in budget.coverage_counts:
                 indices = order[:count]
                 anchors = tuple(
-                    PlaneAnchor(image=ref[index], axis=0, index=index)
+                    PlaneAnchor(image=ref[index], plane="xy", at=index)
                     for index in indices
                 )
-                volume = api.generate(
-                    anchors,
-                    seed=seed,
-                    anchor_strength=strength if count else 0.0,
-                    guidance=guidance,
-                )
+                volume = api.generate(anchors, seed=seed, guidance=guidance)
                 rows.append(
                     {
                         "seed": seed,

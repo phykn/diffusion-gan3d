@@ -18,14 +18,19 @@ from src.config.io import PROJECT_ROOT
 from src.train.checkpoint import complete_checkpoint, resolve_checkpoint
 from src.train.run import resume_stage, train_stage
 
-LOSSES = ("loss/generator", "loss/generator_total", "loss/critic", "loss/vf")
+LOSSES = (
+    "loss/generator",
+    "loss/generator_total",
+    "loss/critic",
+    "loss/mirror_balance",
+)
 
 
 def _config(base, steps, **values):
     config = change_setting(base, "train.total_steps", steps)
     for path, value in {
-        "train.weights_every_steps": 1,
-        "train.archive_every_steps": 1,
+        "train.export_every_steps": 1,
+        "train.checkpoint_every_steps": 1,
         "train.structure_every_steps": 0,
         **values,
     }.items():

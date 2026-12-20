@@ -17,7 +17,7 @@ CONFIG = load_server_config(
 )
 
 
-SIZE_OPTIONS = ("blocks", "shape", "anchors")
+SIZE_OPTIONS = ("blocks", "shape", "anchors", "fractions", "profile", "guidance")
 
 
 class Recorder:
@@ -72,7 +72,9 @@ def client(service, tmp_path, monkeypatch):
     )
     (assets / "app.js").write_text("", encoding="utf-8")
     monkeypatch.setattr(server_module, "FRONTEND_DIR", front)
-    monkeypatch.setattr(response_module, "pore_tortuosity", lambda _volume, device: 1.5)
+    monkeypatch.setattr(
+        response_module, "pore_tortuosity", lambda _volume, axis, device: 1.5 + axis
+    )
     return TestClient(create_app(inference=service, config=CONFIG))
 
 
@@ -83,40 +85,16 @@ def test_health_reports_the_loaded_model(client, pipeline):
     assert response.json() == {
         "device": "cpu",
         "crop_size": 32,
+        "lr_size": 16,
+        "pixels_per_voxel": 2.0,
+        "overlap": 4,
+        "guidance": pipeline.lr.settings.guidance,
         "num_phases": pipeline.num_phases,
-        "height_enabled": False,
-        "height_extent": None,
+        "depth_extent": pipeline.depth_extent,
         "pore_phase": 0,
         "max_axis_blocks": 63,
+        "tortuosity_max_voxels": 256**3,
     }
-
-
-def test_health_reports_the_height_range(tiny_anode_sr_run):
-    app = create_app(inference=tiny_pipeline(tiny_anode_sr_run), config=CONFIG)
-    info = TestClient(app).get("/api/health").json()
-    assert info["height_enabled"] is True and info["height_extent"] == 64
-
-
-def without_height_extent(api):
-    """As if the side images had unequal heights."""
-    data = api.config.data.model_copy(update={"height_extent": None})
-    api.config = api.config.model_copy(update={"data": data})
-
-
-def test_health_without_a_default_height_extent(tiny_anode_sr_run):
-    reference = TestClient(
-        create_app(inference=tiny_pipeline(tiny_anode_sr_run), config=CONFIG)
-    ).get("/api/health")
-    pipeline = tiny_pipeline(tiny_anode_sr_run)
-    without_height_extent(pipeline.lr)
-    without_height_extent(pipeline.sr)
-    response = TestClient(create_app(inference=pipeline, config=CONFIG)).get(
-        "/api/health"
-    )
-    assert response.status_code == 200
-    info = response.json()
-    assert info["height_extent"] is None
-    assert info["max_axis_blocks"] == reference.json()["max_axis_blocks"]
 
 
 def test_frontend_is_served_by_the_api_process(client):
@@ -131,7 +109,7 @@ def test_generate_returns_raw_labels_and_metadata(client, service):
     assert response.status_code == 200
     assert response.headers["content-type"] == "application/octet-stream"
     assert response.headers["x-volume-shape"] == "32,32,32"
-    assert response.headers["x-tortuosity"] == "1.5"
+    assert response.headers["x-tortuosity"] == "1.5,2.5,3.5"
     assert len(response.content) == 32**3
     assert service.calls[0]["seed"] == 3
     assert service.calls[0]["anchors"] == ()
@@ -144,18 +122,42 @@ def test_the_same_seed_gives_the_same_volume(client, service):
     assert first.content == second.content
 
 
-def test_generate_forwards_height(tiny_anode_sr_run):
-    service = Recorder(tiny_pipeline(tiny_anode_sr_run), real=True)
-    client = TestClient(create_app(inference=service, config=CONFIG))
+def test_generate_forwards_depth_and_targets(client, service):
+    service.real = True
+    profile = {
+        "interpolation": "constant",
+        "points": [[0, [0.5, 0.5]], [0.5, [0.2, 0.8]]],
+    }
     response = client.post(
-        "/api/generate", json={"height_origin": 16, "height_extent": 64}
+        "/api/generate",
+        json={
+            "depth_origin": 16,
+            "depth_extent": 64,
+            "profile": profile,
+            "guidance": 0.5,
+        },
     )
     assert response.status_code == 200
-    assert service.calls[0]["height_origin"] == 16
-    assert service.calls[0]["height_extent"] == 64
-    response = client.post("/api/generate", json={"height_origin": 48})
+    call = service.calls[0]
+    assert (call["depth_origin"], call["depth_extent"], call["guidance"]) == (
+        16,
+        64,
+        0.5,
+    )
+    assert call["profile"]["points"][1] == (0.5, [0.2, 0.8])
+    response = client.post("/api/generate", json={"fractions": [0.3, 0.7]})
+    assert response.status_code == 200
+    assert service.calls[1]["fractions"] == [0.3, 0.7]
+
+
+def test_generate_reports_invalid_targets(client, service):
+    service.real = True
+    both = {"fractions": [0.3, 0.7], "profile": {"points": [[0, [0.3, 0.7]]]}}
+    response = client.post("/api/generate", json=both)
     assert response.status_code == 422
-    assert "outside the source image height" in response.json()["detail"]
+    assert "not both" in response.json()["detail"]
+    response = client.post("/api/generate", json={"fractions": [0.3, 0.3]})
+    assert "sum to 1" in response.json()["detail"]
 
 
 def test_raw_blocks_match_the_volume_shape_header(client):
@@ -182,7 +184,7 @@ def test_generate_accepts_the_largest_torch_seed(client, service):
 def test_tortuosity_is_opt_in_and_stays_under_the_generation_lock(client, monkeypatch):
     calls = []
 
-    def measure(volume, device):
+    def measure(volume, axis, device):
         assert client.app.state.generate_lock.locked()
         calls.append(volume.shape)
         return None
@@ -192,7 +194,8 @@ def test_tortuosity_is_opt_in_and_stays_under_the_generation_lock(client, monkey
     assert response.status_code == 200 and not calls
     assert "x-tortuosity" not in response.headers
     response = client.post("/api/generate", json={"tortuosity": True})
-    assert len(calls) == 1 and response.headers["x-tortuosity"] == "unavailable"
+    assert len(calls) == 3
+    assert response.headers["x-tortuosity"] == "unavailable,unavailable,unavailable"
     assert not client.app.state.generate_lock.locked()
 
 
@@ -215,7 +218,7 @@ def test_a_centered_anchor_and_blocks_reach_the_generator(client, service):
         "/api/generate",
         json={
             "anchors": [
-                {"image": [[0, 1], [1, 0]], "axis": 0, "index": 0, "position": None}
+                {"image": [[0, 1], [1, 0]], "plane": "xz", "at": 3, "position": None}
             ],
             "blocks": [2, 2, 2],
         },
@@ -225,7 +228,7 @@ def test_a_centered_anchor_and_blocks_reach_the_generator(client, service):
     call = service.calls[0]
     assert call["blocks"] == (2, 2, 2)
     anchor = call["anchors"][0]
-    assert (anchor.axis, anchor.index, anchor.position) == (0, 0, None)
+    assert (anchor.plane, anchor.at, anchor.position) == ("xz", 3, None)
     assert anchor.image.tolist() == [[0, 1], [1, 0]]
 
 
@@ -239,23 +242,23 @@ def test_a_prepared_crop_anchors_the_first_section(client, service, pipeline):
     response = client.post(
         "/api/generate",
         json={
-            "anchors": [{"image": fractions, "axis": 0, "index": 0}],
+            "anchors": [{"image": fractions, "plane": "yz", "at": 1}],
             "blocks": [1, 2, 2],
         },
     )
     assert response.status_code == 200
 
 
-def test_prepare_rejects_a_crop_of_the_wrong_size(client):
-    response = client.post("/api/prepare", json={"image": [[0, 1], [1, 0]]})
+def test_prepare_rejects_a_crop_off_the_voxel_grid(client):
+    response = client.post("/api/prepare", json={"image": [[0, 1, 0], [1, 0, 1]]})
     assert response.status_code == 422
-    assert "32 x 32" in response.json()["detail"]
+    assert "multiples of 2" in response.json()["detail"]
 
 
 def test_generate_rejects_a_non_rectangular_anchor(client):
     response = client.post(
         "/api/generate",
-        json={"anchors": [{"image": [[0, 1], [1]], "axis": 0, "index": 0}]},
+        json={"anchors": [{"image": [[0, 1], [1]]}]},
     )
     assert response.status_code == 422
 
@@ -313,11 +316,13 @@ def test_cpu_cuda_and_apple_gpu_oom_return_413(client, service, monkeypatch, exc
         {"blocks": [64, 64, 64]},
         {"shape": [-1, 32, 32]},
         {"shape": True},
-        {"anchors": [{"image": [[0]], "axis": 0, "index": 0}] * 2},
-        {"anchors": [{"image": [[0] * 1025], "axis": 0, "index": 0}]},
-        {"vf_profile": {}},
+        {"anchors": [{"image": [[0]]}] * 2},
+        {"anchors": [{"image": [[0] * 1025]}]},
+        {"anchors": [{"image": [[0]], "plane": "zx"}]},
+        {"vf": [0.5, 0.5]},
+        {"guidance": -1.0},
+        {"depth_extent": 0},
         {"format": "tiff"},
-        {"guidance": 2.0},
     ],
 )
 def test_request_limits_reject_before_inference(client, service, payload):
@@ -347,7 +352,7 @@ def test_preflight_counts_anchors(client, service, monkeypatch):
     monkeypatch.setattr(
         service, "check_memory", lambda estimate, **_: seen.append(estimate)
     )
-    anchor = {"image": [[0, 1], [1, 0]], "axis": 0, "index": 0}
+    anchor = {"image": [[0, 1], [1, 0]]}
     client.post("/api/generate", json={})
     client.post(
         "/api/generate",

@@ -3,18 +3,5 @@ images:
   xz: data/generated/simul_anode/slices/1
   yz: data/generated/simul_anode/slices/2
 
-resolution:
-  crop_size: 128
-  lo_res_size: 64
-  sr_scale: 2
-
-structure:
-  isotropic: false
-  depth_gradient: true
-  mirror_symmetric: false
-
-tune:
-  lr:
-    loss:
-      r1_weight: 1.0
-  sr: {}
+sr_size: 128
+lr_size: 64

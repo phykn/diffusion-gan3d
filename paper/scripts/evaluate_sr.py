@@ -10,7 +10,6 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from paper.scripts.common import (
-    archived_generators,
     cache_dir,
     cached,
     connectivity,
@@ -18,19 +17,21 @@ from paper.scripts.common import (
     interface_density,
     mean_std,
     parse_args,
+    read_evaluation,
     real_crops,
+    run_generators,
     wall_minutes,
 )
 from paper.scripts.evaluate_lr import FULL, SMOKE
 from src.api import SuperResolutionAPI
-from src.config.io import load_generation_settings, load_yaml, shorten_path
+from src.config.io import shorten_path
 from src.data.resize import downsample
 from src.stats.sections import (
     label_sections,
     section_errors,
     section_statistics,
 )
-from src.train.selection import lr_mse
+from src.train.evaluation import lr_mse
 
 DESCRIPTION = (
     "Evaluate one run's SR stage for the paper: HR structure, baselines and LR "
@@ -53,13 +54,11 @@ def evaluate(args):
     samples = (SMOKE if args.smoke else FULL).samples
     api = SuperResolutionAPI(run, args.device)
     config = api.config
-    scale = api.scale_factor
-    settings = load_generation_settings()
-    scores = load_yaml(run / "selection" / "scores.yaml")
-    best = int(scores["best_step"])
+    scale = api.scale
+    final, weights = run_generators(run, "sr")
     cache = cache_dir(args.out, run, args.smoke)
 
-    real_labels = label_sections(real_crops(config, config.data.hi_res_size))
+    real_labels = label_sections(real_crops(config, config.data.sr_size))
     noise = section_errors(real_labels[0::2], real_labels[1::2])
     reference = section_statistics(real_labels)
     phases = real_labels.shape[1]
@@ -67,21 +66,16 @@ def evaluate(args):
     low = cached(
         cache / "lr.pt",
         args.reuse,
-        lambda: [
-            api.lr.generate_probs(seed=seed, guidance=settings.guidance)
-            for seed in range(samples)
-        ],
+        lambda: [api.lr.generate_probs(seed=seed) for seed in range(samples)],
     )
-    weights = {best: run / "generator.pt"} | archived_generators(run)
 
     results = {
         "run": shorten_path(run),
         "lr_run": config.source.lr_run,
-        "best_step": best,
+        "step": final,
         "training_minutes": wall_minutes(run / "tensorboard"),
-        "lr_guidance": settings.guidance,
         "real": real_summary(real_labels, noise),
-        "selection": scores["steps"],
+        "evaluation": read_evaluation(run / "tensorboard"),
         "steps": {},
         "baselines": {},
     }
@@ -93,9 +87,9 @@ def evaluate(args):
         )
         print(f"step {step}: {len(volumes)} volumes")
         results["steps"][str(step)] = volume_summary(
-            volumes, low, reference, phases, noise, full=step == best
+            volumes, low, reference, phases, noise, full=step == final
         )
-        if step == best:
+        if step == final:
             high = volumes
     for name, upsample in (("nearest", upsample_nearest), ("linear", upsample_linear)):
         baseline = [upsample(v, scale) for v in low]
@@ -104,9 +98,9 @@ def evaluate(args):
         )
 
     again = cached(
-        cache / f"step{best}-reseed.pt",
+        cache / f"step{final}-reseed.pt",
         args.reuse,
-        lambda: refine_samples(weights[best], args.device, low, RESEED),
+        lambda: refine_samples(weights[final], args.device, low, RESEED),
     )
     nearest = [upsample_nearest(v, scale) for v in low]
     results["reseed"] = {

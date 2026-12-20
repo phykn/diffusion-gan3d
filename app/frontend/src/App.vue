@@ -14,13 +14,19 @@ const form = proxyRefs(useGeneration(editor))
     <Sidebar
       v-model:seed="form.seed"
       v-model:blocks="form.blocks"
-      v-model:axis="form.axis"
-      v-model:height-origin="form.heightOrigin"
-      v-model:height-extent="form.heightExtent"
+      v-model:plane="form.plane"
+      v-model:at="form.at"
+      v-model:depth-origin="form.depthOrigin"
+      v-model:depth-extent="form.depthExtent"
+      v-model:target="form.target"
+      v-model:fractions="form.fractions"
+      v-model:profile-text="form.profileText"
+      v-model:interpolation="form.interpolation"
+      v-model:guidance="form.guidance"
       v-model:measure-tortuosity="form.measureTortuosity"
       :file="form.file" :health="form.health" :health-error="form.healthError"
       :busy="form.busy" :ready="form.ready" :error="form.error"
-      :porosity="form.result?.porosity" :tortuosity="form.result?.tortuosity"
+      :fractions-result="form.result?.fractions" :tortuosity="form.result?.tortuosity"
       @select-file="form.selectFile" @generate="form.generate"
     />
     <section class="editor-main">

@@ -191,8 +191,7 @@ def describe(config, run_dir):
     data = config.data
     field(
         "Resolution",
-        f"crop {data.crop_size} px -> LR {data.lo_res_size} voxels, "
-        f"HR {data.hi_res_size} voxels",
+        f"crops {data.sr_size} px -> LR {data.lr_size} voxels, SR x{data.scale}",
     )
     if config.stage == "sr":
         source = config.source

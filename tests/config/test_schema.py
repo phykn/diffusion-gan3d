@@ -1,7 +1,7 @@
 import pytest
 
 from src.config.build import build_config, change_setting, to_dict
-from src.config.schema import LRConfig, group_planes
+from src.config.schema import LRConfig
 
 
 def _values(**data):
@@ -10,9 +10,8 @@ def _values(**data):
         "data": {
             "images": {"xy": ["data"], "xz": ["data"], "yz": ["data"]},
             "num_phases": 2,
-            "crop_size": 32,
-            "lo_res_size": 16,
-            "hi_res_size": 32,
+            "sr_size": 32,
+            "lr_size": 16,
         }
         | data,
     }
@@ -31,7 +30,7 @@ def test_defaults_and_round_trip():
         ({"trian": {}}, "trian"),
         ({"train": {"total_steps": 0}}, "train.total_steps"),
         ({"train": {"total_steps": "many"}}, "train.total_steps"),
-        ({"augmentation": {"probability": 1.5}}, "augmentation.probability"),
+        ({"loss": {"gradient_penalty": -1.0}}, "loss.gradient_penalty"),
         ({"optim": {"ema_decay": 1.0}}, "optim.ema_decay"),
         ({"loss": {"mirror_balance": {"wieght": 1.0}}}, "loss.mirror_balance.wieght"),
         ({"model": {"critic": {"channels": [32]}}}, "model.critic.channels"),
@@ -39,6 +38,9 @@ def test_defaults_and_round_trip():
             {"model": {"diffusion": {"beta_min": 5.0, "beta_max": 5.0}}},
             "model.diffusion.beta_min",
         ),
+        ({"data": _values()["data"] | {"sr_size": 24}}, "integer multiple"),
+        ({"data": _values()["data"] | {"sr_size": 16}}, "integer multiple"),
+        ({"data": _values()["data"] | {"images": {"xy": ["data"]}}}, "xz or yz"),
     ],
 )
 def test_errors_name_the_key(change, message):
@@ -48,14 +50,14 @@ def test_errors_name_the_key(change, message):
 
 def test_missing_data_key():
     values = _values()
-    del values["data"]["crop_size"]
-    with pytest.raises(ValueError, match="data.crop_size"):
+    del values["data"]["sr_size"]
+    with pytest.raises(ValueError, match="data.sr_size"):
         build_config(values)
 
 
-def test_update_and_groups():
+def test_change_setting():
     config = change_setting(build_config(_values()), "train.total_steps", 3)
     assert config.train.total_steps == 3
-    assert group_planes(config) == {"xy_xz_yz": (0, 1, 2)}
-    split = change_setting(config, "model.critic.plane_groups", [["xy"], ["xz", "yz"]])
-    assert group_planes(split) == {"xy": (0,), "xz_yz": (1, 2)}
+    assert config.data.scale == 2
+    with pytest.raises(ValueError, match="unknown setting"):
+        change_setting(config, "train.r1_every_steps", 1)

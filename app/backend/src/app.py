@@ -9,7 +9,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.backend.src.config import load_server_config
 from app.backend.src.pipeline import HighResolutionPipeline
-from app.backend.src.response import volume_response
+from app.backend.src.response import TORTUOSITY_MAX_VOXELS, volume_response
 from app.backend.src.schema import GenerateRequest, PrepareRequest
 from src.axes import PORE_PHASE
 
@@ -81,44 +81,35 @@ def create_app(
 def describe_model(inference, config):
     limit = 1
     low, high = 2, config.max_blocks
-    # Side images of unequal heights leave no default extent; a single z block
-    # fits in one crop, and the limit along x does not depend on the extent.
-    extent = inference.height_extent
-    if inference.height_enabled and extent is None:
-        extent = inference.crop_size
     while low <= high:
         count = (low + high) // 2
-        # Along x: a z run of blocks could leave the source height.
-        shape = inference.estimate_memory(
-            blocks=(1, 1, count), height_extent=extent
-        ).shape
+        shape = inference.estimate_memory(blocks=(1, 1, count)).shape
         if max(shape) <= config.max_size:
             limit = count
             low = count + 1
         else:
             high = count - 1
+    lr = inference.lr
     return {
         "device": str(inference.device),
-        "crop_size": inference.crop_size,
+        # One LR block in source pixels: the anchor crop.
+        "crop_size": lr.sr_size,
+        "lr_size": lr.lr_size,
+        "pixels_per_voxel": lr.pixels_per_voxel,
+        "overlap": lr.settings.overlap,
+        "guidance": lr.settings.guidance,
         "num_phases": inference.num_phases,
-        "height_enabled": inference.height_enabled,
-        "height_extent": inference.height_extent,
+        "depth_extent": inference.depth_extent,
         "pore_phase": PORE_PHASE,
         "max_axis_blocks": limit,
+        "tortuosity_max_voxels": TORTUOSITY_MAX_VOXELS,
     }
 
 
 def generate_volume(inference, request, config):
-    geometry = {
-        "blocks": request.blocks,
-        "shape": request.shape,
-        "anchors": tuple(anchor.to_anchor() for anchor in request.anchors),
-    }
-    height = {
-        "height_origin": request.height_origin,
-        "height_extent": request.height_extent,
-    }
-    estimate = inference.estimate_memory(**geometry, **height)
+    geometry = {"blocks": request.blocks, "shape": request.shape}
+    targets = request.targets()
+    estimate = inference.estimate_memory(**geometry, **targets)
     if (
         max(estimate.shape) > config.max_size
         or math.prod(estimate.shape) > config.max_voxels
@@ -134,6 +125,8 @@ def generate_volume(inference, request, config):
     inference.check_memory(estimate)
     return inference.generate(
         **geometry,
+        **targets,
         seed=request.seed,
-        **height,
+        depth_origin=request.depth_origin,
+        depth_extent=request.depth_extent,
     )

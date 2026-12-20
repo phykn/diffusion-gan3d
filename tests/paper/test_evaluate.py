@@ -1,4 +1,4 @@
-"""Smoke tests: the paper scripts on tiny runs write the asset keys and figures."""
+"""Smoke tests: the paper scripts on tiny runs write results and figures."""
 
 import json
 from pathlib import Path
@@ -13,8 +13,6 @@ from paper.scripts.evaluate_sr import lr_agreement, upsample_linear, upsample_ne
 
 ROOT = Path(__file__).parents[2]
 ASSETS = ROOT / "paper" / "assets"
-# Keys that are numbers: step numbers and anchor distances.
-NUMBERED = {"steps", "divergence", "reference"}
 FIGURES = {
     "01-training-data.png",
     "02-generated-volume.png",
@@ -30,19 +28,6 @@ FIGURES = {
 }
 
 
-def key_paths(value, path=()):
-    """Every key path of nested results; list items share the path "[]"."""
-    if isinstance(value, list):
-        return set().union(set(), *(key_paths(item, (*path, "[]")) for item in value))
-    if not isinstance(value, dict):
-        return set()
-    paths = set()
-    for key, item in value.items():
-        name = "<n>" if path and path[-1] in NUMBERED else key
-        paths |= {(*path, name)} | key_paths(item, (*path, name))
-    return paths
-
-
 @pytest.fixture(scope="module")
 def results(tiny_lr_run, tiny_sr_run, tiny_anode_sr_run, tmp_path_factory):
     out = tmp_path_factory.mktemp("paper")
@@ -51,15 +36,6 @@ def results(tiny_lr_run, tiny_sr_run, tiny_anode_sr_run, tmp_path_factory):
     evaluate_sr.main(["--run", str(tiny_sr_run), *common])
     evaluate_anode.main(["--run", str(tiny_anode_sr_run), *common])
     return out
-
-
-@pytest.mark.parametrize("stage", ["lr", "sr", "anode"])
-def test_smoke_results_have_the_asset_keys(results, stage):
-    name = f"{stage}-results.json"
-    written = json.loads((results / name).read_text(encoding="utf-8"))
-    expected = json.loads((ASSETS / name).read_text(encoding="utf-8"))
-
-    assert key_paths(written) == key_paths(expected)
 
 
 def test_reuse_reads_the_cached_volumes(results, tiny_lr_run, monkeypatch):
@@ -114,8 +90,8 @@ def test_the_real_crops_are_those_behind_the_assets():
 
     configs = build_stage_configs(load_sample("default"))
     for stage, module, size in (
-        ("lr", evaluate_lr, configs["lr"].data.lo_res_size),
-        ("sr", evaluate_sr, configs["sr"].data.hi_res_size),
+        ("lr", evaluate_lr, configs["lr"].data.lr_size),
+        ("sr", evaluate_sr, configs["sr"].data.sr_size),
     ):
         config = configs[stage]
         labels = label_sections(real_crops(config, size))

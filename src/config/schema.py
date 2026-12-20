@@ -9,8 +9,6 @@ from pydantic import (
     PositiveInt,
 )
 
-from src.axes import PLANES
-
 Plane = Literal["xy", "xz", "yz"]
 Probability = Annotated[float, Field(ge=0, le=1)]
 BelowOne = Annotated[float, Field(ge=0, lt=1)]
@@ -24,21 +22,11 @@ class Settings(BaseModel):
 
 
 class GenerationSettings(Settings):
-    guidance: float
-    anchor_strength: NonNegativeFloat
+    """config/gen.yaml: how strongly DPS follows anchors and target fractions,
+    and how many voxels neighbouring tiles share."""
+
+    guidance: NonNegativeFloat
     overlap: NonNegativeInt
-
-
-class Resolution(Settings):
-    crop_size: PositiveInt
-    lo_res_size: PositiveInt
-    sr_scale: int = Field(ge=2)
-
-
-class Structure(Settings):
-    isotropic: bool
-    depth_gradient: bool
-    mirror_symmetric: bool
 
 
 class Tune(Settings):
@@ -47,21 +35,27 @@ class Tune(Settings):
 
 
 class Sample(Settings):
+    """A config/samples/*.yaml file."""
+
     images: dict[Plane, str | Folders] = Field(min_length=1)
-    resolution: Resolution
-    structure: Structure
-    tune: Tune | None = None
+    sr_size: PositiveInt
+    lr_size: PositiveInt
     num_phases: int | None = Field(None, ge=1, le=256)
+    tune: Tune | None = None
 
 
 class Data(Settings):
     images: dict[Plane, Folders] = Field(min_length=1)
     num_phases: int = Field(ge=1, le=256)
-    crop_size: PositiveInt
-    lo_res_size: PositiveInt
-    hi_res_size: PositiveInt
-    height_extent: PositiveInt | None = None
-    depth_profile: dict | None = None
+    # Training crops are sr_size source pixels; LR sees them at lr_size voxels.
+    sr_size: PositiveInt
+    lr_size: PositiveInt
+    # Height of every side image in source pixels; None when they differ.
+    depth_extent: PositiveInt | None = None
+
+    @property
+    def scale(self):
+        return self.sr_size // self.lr_size
 
 
 class Generator(Settings):
@@ -70,11 +64,12 @@ class Generator(Settings):
     )
     embedding_channels: PositiveInt = 128
     latent_channels: PositiveInt = 64
+    # Sine and cosine pairs of the depth encoding (src/model/layers.py).
+    depth_frequencies: PositiveInt = 4
 
 
 class Critic(Settings):
     channels: tuple[PositiveInt, ...] = Field((32, 64, 128, 256), min_length=2)
-    plane_groups: tuple[tuple[Plane, ...], ...] = (("xy", "xz", "yz"),)
     pyramid_min_size: int = Field(16, ge=2)
 
 
@@ -99,52 +94,31 @@ class SRModel(Model):
     critic: SRCritic = SRCritic()
 
 
-class Augmentation(Settings):
-    probability: Probability = 0.5
-
-
 class RealTransition(Settings):
-    max_gap: PositiveInt = 8
-    ramp_steps: NonNegativeInt = 5000
     weight: NonNegativeFloat = 0.1
+    max_gap: PositiveInt = 8
 
 
 class MirrorBalance(Settings):
-    weight: NonNegativeFloat = 0.0
+    weight: NonNegativeFloat = 10.0
     max_gap: PositiveInt = 4
     tolerance: Probability = 0.02
 
 
-class GroupStatistics(Settings):
-    weight: NonNegativeFloat = 0.1
-    max_gap: PositiveInt = 8
-    tolerance: Probability = 0.01
-    ramp_steps: NonNegativeInt = 5000
+class Consistency(Settings):
+    weight: NonNegativeFloat = 10.0
+    tolerance: NonNegativeFloat = 0.005
 
 
-class SRGroupStatistics(GroupStatistics):
-    ramp_steps: NonNegativeInt = 2500
-
-
-class LRLoss(Settings):
-    r1_weight: NonNegativeFloat = 0.5
-    r2_weight: NonNegativeFloat = 0.1
-    r1_every_steps: PositiveInt = 8
-    volume_fraction_weight: NonNegativeFloat = 1.0
+class Loss(Settings):
+    # R1 and R2 share one weight (R3GAN).
+    gradient_penalty: NonNegativeFloat = 0.5
     real_transition: RealTransition = RealTransition()
     mirror_balance: MirrorBalance = MirrorBalance()
-    group_statistics: GroupStatistics = GroupStatistics()
-    spatial_profile_weight: NonNegativeFloat = 1.0
 
 
-class SRLoss(Settings):
-    r1_weight: NonNegativeFloat = 0.5
-    r2_weight: NonNegativeFloat = 0.1
-    r1_every_steps: PositiveInt = 8
-    downsample_consistency_weight: NonNegativeFloat = 10.0
-    mirror_balance: MirrorBalance = MirrorBalance()
-    group_statistics: SRGroupStatistics = SRGroupStatistics()
-    downsample_mse_tolerance: NonNegativeFloat = 0.005
+class SRLoss(Loss):
+    consistency: Consistency = Consistency()
 
 
 class Optim(Settings):
@@ -155,9 +129,12 @@ class Optim(Settings):
 
 
 class BurnIn(Settings):
+    """R3GAN burn-in: over `steps` the learning rates fall to lr_scale, the
+    gradient penalty to penalty_scale, and Adam beta2 rises to beta2."""
+
     steps: NonNegativeInt = 5000
-    regularization_scale: NonNegativeFloat = 0.1
     lr_scale: NonNegativeFloat = 0.25
+    penalty_scale: NonNegativeFloat = 0.1
     beta2: BelowOne = 0.99
 
 
@@ -165,21 +142,16 @@ class SRBurnIn(BurnIn):
     steps: NonNegativeInt = 2500
 
 
-class LRBank(Settings):
-    size: PositiveInt = 8
-    guidance: float = 0.9
-    refresh_every_steps: NonNegativeInt = 500
-    flips: bool = True
-
-
 class Train(Settings):
     total_steps: PositiveInt = 10000
     real_batch_size: PositiveInt = 8
     volume_batch_size: PositiveInt = 1
     slice_pairs_per_plane: PositiveInt = 16
-    weights_every_steps: PositiveInt = 500
-    archive_every_steps: PositiveInt = 2500
+    # Export the EMA and log the section score; checkpoint for resume.
+    export_every_steps: PositiveInt = 500
+    checkpoint_every_steps: PositiveInt = 2500
     structure_every_steps: NonNegativeInt = 250
+    evaluation_volumes: NonNegativeInt = 8
     mixed_precision: bool = True
     seed: NonNegativeInt = 0
 
@@ -189,25 +161,18 @@ class SRTrain(Train):
     slice_pairs_per_plane: PositiveInt = 8
 
 
-class SpatialProfile(Settings):
-    enabled: bool = False
-    num_bins: PositiveInt = 16
+class LRBank(Settings):
+    """Frozen LR volumes SR trains on; one is replaced every refresh_every_steps."""
+
+    size: PositiveInt = 8
+    refresh_every_steps: NonNegativeInt = 500
 
 
-class LRConditioning(Settings):
-    height_enabled: bool = False
-    spatial_profile: SpatialProfile = SpatialProfile()
-    cfg_dropout_probability: Probability = 0.1
+class Corruption(Settings):
+    """Gaussian noise on the coarse SR input (noise conditioning augmentation)."""
 
-
-class SRConditioning(Settings):
-    height_enabled: bool = False
-    coarse_corruption_probability: Probability = 0.5
-    coarse_corruption_strength: Probability = 0.2
-
-
-class Selection(Settings):
-    samples: PositiveInt = 8
+    probability: Probability = 0.5
+    strength: Probability = 0.2
 
 
 class Source(Settings):
@@ -216,53 +181,44 @@ class Source(Settings):
 
 
 class LRConfig(Settings):
-    stage: str = "lr"
+    stage: Literal["lr"] = "lr"
     nickname: str = ""
     data: Data
     model: Model = Model()
-    augmentation: Augmentation = Augmentation()
-    loss: LRLoss = LRLoss()
+    loss: Loss = Loss()
     optim: Optim = Optim()
     burn_in: BurnIn = BurnIn()
     train: Train = Train()
-    conditioning: LRConditioning = LRConditioning()
-    selection: Selection = Selection()
 
     @property
     def patch_size(self):
-        return self.data.lo_res_size
+        return self.data.lr_size
 
     @property
-    def profile_enabled(self):
-        return self.conditioning.spatial_profile.enabled
+    def pixels_per_voxel(self):
+        return self.data.sr_size / self.patch_size
 
 
 class SRConfig(Settings):
-    stage: str = "sr"
+    stage: Literal["sr"] = "sr"
     nickname: str = ""
     data: Data
     model: SRModel = SRModel()
-    augmentation: Augmentation = Augmentation()
     loss: SRLoss = SRLoss()
     optim: Optim = Optim()
     burn_in: SRBurnIn = SRBurnIn()
-    lr_bank: LRBank = LRBank()
     train: SRTrain = SRTrain()
-    conditioning: SRConditioning = SRConditioning()
-    selection: Selection = Selection()
+    lr_bank: LRBank = LRBank()
+    corruption: Corruption = Corruption()
     source: Source = Source()
 
     @property
     def patch_size(self):
-        return self.data.hi_res_size
+        return self.data.sr_size
 
     @property
-    def profile_enabled(self):
-        return False
-
-    @property
-    def scale_factor(self):
-        return self.data.hi_res_size // self.data.lo_res_size
+    def pixels_per_voxel(self):
+        return 1.0
 
 
 CONFIG_TYPES = {"lr": LRConfig, "sr": SRConfig}
@@ -272,13 +228,3 @@ STAGES = tuple(CONFIG_TYPES)
 def is_section(setting):
     kind = setting.annotation
     return isinstance(kind, type) and issubclass(kind, Settings)
-
-
-def group_planes(config):
-    groups = [
-        tuple(sorted(PLANES.index(plane) for plane in group))
-        for group in config.model.critic.plane_groups
-    ]
-    return {
-        "_".join(PLANES[index] for index in group): group for group in sorted(groups)
-    }

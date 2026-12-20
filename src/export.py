@@ -4,12 +4,13 @@ from pathlib import Path
 import torch
 
 from src.config.build import build_config, to_dict
+from src.data.depth import depth_channels
 from src.model.denoiser import Denoiser3D
 from src.model.diffusion import Diffusion
 from src.storage import torch_save
 
 FORMAT = "diffusion-gan3d.export"
-VERSION = 3
+VERSION = 4
 STAGE_NAMES = {"lr": "LR", "sr": "SR"}
 
 
@@ -83,14 +84,14 @@ def load_denoiser(payload, config):
 
 
 def build_denoiser(config):
+    generator = config.model.generator
     return Denoiser3D(
         num_phases=config.data.num_phases,
-        channels=config.model.generator.channels,
-        embedding_channels=config.model.generator.embedding_channels,
-        latent_channels=config.model.generator.latent_channels,
+        channels=generator.channels,
+        embedding_channels=generator.embedding_channels,
+        latent_channels=generator.latent_channels,
+        depth_channels=depth_channels(generator.depth_frequencies),
         gradient_checkpointing=config.model.gradient_checkpointing,
-        height_enabled=config.conditioning.height_enabled,
-        profile_enabled=config.profile_enabled,
         coarse_enabled=config.stage == "sr",
     )
 
@@ -104,12 +105,10 @@ def check_lr_source(lr, sr):
     """Raise if the SR settings differ from the LR ones the SR model depends on."""
     differences = []
     for key in (
-        "data.crop_size",
-        "data.lo_res_size",
-        "data.hi_res_size",
+        "data.sr_size",
+        "data.lr_size",
         "data.num_phases",
-        "conditioning.height_enabled",
-        "data.height_extent",
+        "data.depth_extent",
     ):
         section, name = key.split(".")
         mine = getattr(getattr(sr, section), name)

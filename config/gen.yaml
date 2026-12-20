@@ -1,4 +1,5 @@
 # Defaults for volume generation. Keys are listed in src/config/schema.py.
-guidance: 0.9
-anchor_strength: 1.0
+# DPS strength toward anchors and target phase fractions (0 turns it off).
+guidance: 1.0
+# Voxels neighbouring tiles share and blend.
 overlap: 8

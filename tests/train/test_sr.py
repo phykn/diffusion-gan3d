@@ -16,7 +16,7 @@ from src.train.run import resume_stage, train_stage
 from src.train.sr import corrupt_coarse
 
 TINY = Path(__file__).parents[1] / "fixtures" / "tiny"
-LOSSES = ("loss/generator", "loss/generator_total", "loss/critic", "consistency")
+LOSSES = ("loss/generator", "loss/generator_total", "loss/critic", "loss/consistency")
 
 
 def _losses(run_dir):
@@ -69,36 +69,40 @@ def _sample_file(folder, images, **tune):
 
 def test_a_mismatched_sr_stops_before_lr_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    sample = _sample_file(tmp_path, TINY / "default", sr={"data": {"lo_res_size": 8}})
-    with pytest.raises(ValueError, match="data.lo_res_size 16 \\(LR\\) != 8"):
+    sample = _sample_file(tmp_path, TINY / "default", sr={"data": {"lr_size": 8}})
+    with pytest.raises(ValueError, match="data.lr_size 16 \\(LR\\) != 8"):
         train.main([str(sample), "--run-dir", str(tmp_path / "run" / "x")])
     assert not (tmp_path / "run").exists()
 
 
-def test_corruption_replaces_blocks_and_reports_the_level():
+def test_corruption_adds_gaussian_noise_at_the_reported_level():
     low = torch.zeros(4, 2, 8, 8, 8)
     low[:, 0] = 1
     generator = torch.Generator().manual_seed(0)
     corrupted, level = corrupt_coarse(low, 1.0, 1.0, generator)
-    changed = (corrupted != low).any(1)
-    assert changed.any()
-    torch.testing.assert_close(level, changed.float().mean((1, 2, 3)))
+    assert (level > 0).all() and (level <= 1).all()
+    # Variance-preserving: the noise std in the signal space is the level.
+    signal = corrupted.mul(2).sub(1)
+    expected = (1 - level.square()).sqrt().view(-1, 1, 1, 1, 1) * low.mul(2).sub(1)
+    noise_std = (signal - expected).std((1, 2, 3, 4))
+    torch.testing.assert_close(noise_std, level, atol=0.05, rtol=0.1)
     same, zero = corrupt_coarse(low, 0.0, 1.0, generator)
-    assert torch.equal(same, low) and not zero.any()
+    torch.testing.assert_close(same, low)
+    assert not zero.any()
 
 
-def test_a_height_conditioned_sr_stage_refines_at_a_depth(tiny_anode_sr_run):
+def test_sr_refines_at_a_depth(tiny_anode_sr_run):
     api = SuperResolutionAPI(tiny_anode_sr_run, "cpu")
-    assert api.config.conditioning.height_enabled
-    low = api.lr.generate(shape=16, seed=0, height_origin=16.0)
-    high = api.refine(low, seed=0, height_origin=16.0)
+    low = api.lr.generate(shape=16, seed=0, depth_origin=16.0)
+    high = api.refine(low, seed=0, depth_origin=16.0)
     assert high.shape == (32, 32, 32)
-    with pytest.raises(ValueError, match="outside the source image height"):
-        api.refine(low, seed=0, height_origin=48.0)
+    assert not torch.equal(high, api.refine(low, seed=0, depth_origin=0.0))
 
 
-def test_a_mirror_symmetric_sr_stage_keeps_the_mirror_balance(tiny_sr_run):
+def test_sr_keeps_the_mirror_balance_and_real_transitions(tiny_sr_run):
     # Downsample consistency cannot see a shear finer than an LR voxel.
     events = EventAccumulator(str(tiny_sr_run / "tensorboard"))
     events.Reload()
-    assert "loss/mirror_balance" in events.Tags()["scalars"]
+    tags = events.Tags()["scalars"]
+    assert "loss/mirror_balance" in tags
+    assert "loss/consistency" in tags
