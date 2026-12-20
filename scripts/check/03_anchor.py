@@ -83,7 +83,13 @@ def check_anchors(args, parser):
     section("Anchor check")
     prepare_check(args, __file__)
     api = LowResolutionAPI(args.weight, args.device)
-    anchors, indices, target, labels, source = build_anchors(args, api, parser)
+    setup = build_anchors(args, api, parser)
+    anchors, indices, target, labels = (
+        setup.anchors,
+        setup.indices,
+        setup.target,
+        setup.labels,
+    )
     if indices:
         field("Guidance", f"{args.guidance:.2f}")
     options = {"seed": args.seed + 1, **depth_options(args)}
@@ -105,7 +111,7 @@ def check_anchors(args, parser):
         "plane": args.plane,
         "indices": list(indices),
         "guidance": args.guidance,
-        "anchor": source,
+        "anchor": setup.source,
         "side": args.side,
         "anchor_match": match,
         "smoothness": dataclasses.asdict(smoothness),
@@ -139,43 +145,59 @@ def check_anchors(args, parser):
         show_napari(generated)
 
 
+@dataclasses.dataclass
+class AnchorSetup:
+    """The anchors of one check: sections of a generated reference (target),
+    or one real boundary plane (labels, source)."""
+
+    anchors: list
+    indices: tuple
+    target: torch.Tensor | None = None
+    labels: torch.Tensor | None = None
+    source: dict | None = None
+
+
 def build_anchors(args, api, parser):
-    patch = api.lr_size
     if args.anchor is None:
-        count = args.count if args.guidance > 0 else 0
-        if count > patch:
-            parser.error(f"--count must be at most {patch}.")
-        status("Generating reference")
-        reference = api.generate(seed=args.seed)
-        sections = reference.movedim(args.axis, 0)
-        indices = select_indices(sections.shape[0], count)
-        anchors = [
-            PlaneAnchor(sections[index], plane=args.plane, at=index)
-            for index in indices
-        ]
-        field("Anchors", f"{len(indices)} {args.plane} planes")
-        target, labels, source = reference, None, None
-    else:
-        index = 0 if args.side == "start" else patch - 1
-        image, crop, height = load_anchor_image(args.anchor, api)
-        # A real xz/yz image puts the volume at the depth of its crop, in a
-        # coating as thick as the image, unless the flags say otherwise.
-        if args.axis != 0:
-            if args.depth_origin is None:
-                args.depth_origin = float(crop[0])
-            if args.depth_extent is None:
-                args.depth_extent = float(height)
-        indices = (index,)
-        anchors = [PlaneAnchor(image, plane=args.plane, at=index)]
-        labels = image.argmax(0)
-        source = {"path": str(args.anchor.resolve()), "crop": list(crop)}
-        field(
-            "Anchor",
-            f"{args.anchor.resolve()}, crop {crop} -> input {patch} x {patch}",
-        )
-        field("Boundary", f"{args.plane}, {args.side} plane {index}")
-        target = None
-    return anchors, indices, target, labels, source
+        return reference_anchors(args, api, parser)
+    return real_anchor(args, api)
+
+
+def reference_anchors(args, api, parser):
+    patch = api.lr_size
+    count = args.count if args.guidance > 0 else 0
+    if count > patch:
+        parser.error(f"--count must be at most {patch}.")
+    status("Generating reference")
+    reference = api.generate(seed=args.seed)
+    sections = reference.movedim(args.axis, 0)
+    indices = select_indices(sections.shape[0], count)
+    anchors = [
+        PlaneAnchor(sections[index], plane=args.plane, at=index) for index in indices
+    ]
+    field("Anchors", f"{len(indices)} {args.plane} planes")
+    return AnchorSetup(anchors, indices, target=reference)
+
+
+def real_anchor(args, api):
+    patch = api.lr_size
+    index = 0 if args.side == "start" else patch - 1
+    image, crop, height = load_anchor_image(args.anchor, api)
+    # A real xz/yz image puts the volume at the depth of its crop, in a
+    # coating as thick as the image, unless the flags say otherwise.
+    if args.axis != 0:
+        if args.depth_origin is None:
+            args.depth_origin = float(crop[0])
+        if args.depth_extent is None:
+            args.depth_extent = float(height)
+    field("Anchor", f"{args.anchor.resolve()}, crop {crop} -> input {patch} x {patch}")
+    field("Boundary", f"{args.plane}, {args.side} plane {index}")
+    return AnchorSetup(
+        [PlaneAnchor(image, plane=args.plane, at=index)],
+        (index,),
+        labels=image.argmax(0),
+        source={"path": str(args.anchor.resolve()), "crop": list(crop)},
+    )
 
 
 def load_anchor_image(path, api):

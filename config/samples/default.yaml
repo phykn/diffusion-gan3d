@@ -1,12 +1,7 @@
-# Training sample. Keys are listed in src/config/schema.py (Sample); every
-# other setting takes its default there and can be changed under tune.lr or
-# tune.sr.
 images:
   xy: data
   xz: data
   yz: data
 
-# Training crops in source pixels; SR generates at this resolution.
 sr_size: 128
-# The same crops in LR voxels; sr_size / lr_size is the SR scale.
 lr_size: 64

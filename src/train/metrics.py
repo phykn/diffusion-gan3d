@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from src.axes import AXIS_NAMES, PLANES, PORE_PHASE
+from src.device import wide_dtype
 from src.stats.sections import label_sections, section_errors
 from src.stats.volume import spanning_fractions, tilt_balance
 
@@ -77,3 +78,30 @@ def measure_sections(probs, real):
         for name, value in section_errors(images, fake)._asdict().items():
             metrics[f"structure/{PLANES[axis]}/{name}"] = value
     return metrics
+
+
+def materialize(scalars):
+    """The scalars with each tensor turned into a Python number (one sync)."""
+    keys = [key for key, value in scalars.items() if isinstance(value, torch.Tensor)]
+    result = dict(scalars)
+    if not keys:
+        return result
+    device = scalars[keys[0]].device
+    dtype = wide_dtype(device)
+    numbers = (
+        torch.stack(
+            [
+                scalars[key].detach().to(device=device, dtype=dtype).reshape(())
+                for key in keys
+            ]
+        )
+        .cpu()
+        .tolist()
+    )
+    for key, number in zip(keys, numbers, strict=True):
+        kind = scalars[key].dtype
+        if kind == torch.bool:
+            result[key] = bool(number)
+        else:
+            result[key] = float(number) if kind.is_floating_point else int(number)
+    return result

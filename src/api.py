@@ -18,7 +18,8 @@ from src.export import (
     load_denoiser,
     read_export,
 )
-from src.sampling.guidance import FractionTarget, Guidance, PlaneAnchor
+from src.sampling.anchors import PlaneAnchor
+from src.sampling.guidance import Guidance
 from src.sampling.inputs import DepthPlacement, TileInputs
 from src.sampling.memory import check_memory, estimate_memory
 from src.sampling.plan import (
@@ -28,6 +29,7 @@ from src.sampling.plan import (
     parse_shape,
 )
 from src.sampling.sampler import Predictor, TileSampler
+from src.sampling.targets import FractionTarget
 
 __all__ = ["LowResolutionAPI", "PlaneAnchor", "SuperResolutionAPI"]
 
@@ -81,21 +83,31 @@ class SamplingRequest:
         )
 
 
-def load_predictor(weights, stage, device):
-    payload = read_export(weights, stage)
-    config = export_config(payload)
-    model = load_denoiser(payload, config).to(device)
-    diffusion = build_diffusion(config).to(device)
-    return payload, config, Predictor(model, diffusion, config, device)
+class _StageAPI:
+    """One stage's export on a device: its settings and predictor."""
 
-
-class LowResolutionAPI:
-    """LR volumes from noise. Sizes and anchor coordinates are LR voxels; depth
-    origin and extent are source pixels of the side images."""
+    stage = None
 
     def __init__(self, weights, device=None):
         self.device = check_device(default_device() if device is None else device)
-        _, self.config, self.predictor = load_predictor(weights, "lr", self.device)
+        self.payload = read_export(weights, self.stage)
+        self.config = export_config(self.payload)
+        model = load_denoiser(self.payload, self.config).to(self.device)
+        diffusion = build_diffusion(self.config).to(self.device)
+        self.predictor = Predictor(model, diffusion, self.config, self.device)
+
+    def check_memory(self, estimate, storage="auto"):
+        return check_memory(estimate, self.device, storage)
+
+
+class LowResolutionAPI(_StageAPI):
+    """LR volumes from noise. Sizes and anchor coordinates are LR voxels; depth
+    origin and extent are source pixels of the side images."""
+
+    stage = "lr"
+
+    def __init__(self, weights, device=None):
+        super().__init__(weights, device)
         data = self.config.data
         self.sr_size = data.sr_size
         self.lr_size = data.lr_size
@@ -157,15 +169,12 @@ class LowResolutionAPI:
             guided=guided,
         )
 
-    def check_memory(self, estimate, storage="auto"):
-        return check_memory(estimate, self.device, storage)
-
     def generate(self, anchors=(), **options):
         """Labels uint8 (D, H, W) on the CPU.
 
         anchors: PlaneAnchor sections to follow. fractions: target phase
         fractions of the whole volume; profile: target fractions over depth
-        (src/sampling/guidance.py ProfileSpec). guidance: their DPS strength
+        (src/sampling/targets.py ProfileSpec). guidance: their DPS strength
         (config/gen.yaml when None; 0 turns it off).
         """
         return self._generate(anchors, probabilities=False, **options)
@@ -232,16 +241,15 @@ def lr_fractions(low, num_phases):
     return encode_phases(low.detach().cpu()[None], num_phases)[0]
 
 
-class SuperResolutionAPI:
+class SuperResolutionAPI(_StageAPI):
     """Source-resolution volumes from LR ones; the SR export carries the LR
     model it refines. tile_size and overlap are HR voxels; tiles default to
     the training size."""
 
+    stage = "sr"
+
     def __init__(self, weights, device=None, lr_weights=None):
-        self.device = check_device(default_device() if device is None else device)
-        payload, self.config, self.predictor = load_predictor(
-            weights, "sr", self.device
-        )
+        super().__init__(weights, device)
         data = self.config.data
         self.sr_size = data.sr_size
         self.lr_size = data.lr_size
@@ -249,7 +257,7 @@ class SuperResolutionAPI:
         self.num_phases = data.num_phases
         self.margin = choose_sr_margin(self.scale)
         self.lr = LowResolutionAPI(
-            payload["lr"] if lr_weights is None else lr_weights, self.device
+            self.payload["lr"] if lr_weights is None else lr_weights, self.device
         )
         check_lr_source(self.lr.config, self.config)
 
@@ -292,9 +300,6 @@ class SuperResolutionAPI:
             # The LR fractions and their padded copy stay in RAM.
             extra_host_bytes=4 * self.num_phases * (low + padded),
         )
-
-    def check_memory(self, estimate, storage="auto"):
-        return check_memory(estimate, self.device, storage)
 
     def refine(self, low, **options):
         """HR labels uint8 (D, H, W) * scale on the CPU."""

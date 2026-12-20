@@ -1,41 +1,28 @@
-import copy
 from dataclasses import dataclass, field
 
 import torch
-from torch import nn
 
 from src.axes import PLANES
 from src.data.augment import flip_sections
 from src.data.crops import CropSampler
-from src.data.depth import depth_channels, encode_depth, voxel_depths
-from src.device import gpu_amp, wide_dtype
+from src.data.depth import encode_depth, voxel_depths
+from src.device import gpu_amp
 from src.export import build_denoiser, build_diffusion, export_payload
-from src.model.critic import PairCritic2D
 from src.rng import RunRandom, randint, randn
 from src.train.burn_in import burn_in_values
-from src.train.losses.gan import critic_objective, relativistic_loss
+from src.train.critics import build_critics, critic_losses, score_pairs
+from src.train.losses.gan import relativistic_loss
 from src.train.losses.mirror_balance import mirror_balance_loss
 from src.train.losses.transition import real_transition_loss
-from src.train.metrics import structure_metrics
-
-
-@dataclass
-class RealCrops:
-    """Real sections of one plane for one step, on the training device."""
-
-    images: torch.Tensor  # [B, K, p, p] phase fractions
-    depths: torch.Tensor | None = None  # [B, p] row depths (side planes)
-    origins: torch.Tensor | None = None  # [B] source row of the crop top
-    extents: torch.Tensor | None = None  # [B] source image heights
-
-
-@dataclass
-class Pairs:
-    """Sections (x_t, x_t+1) of one plane, with the depth of their rows."""
-
-    previous: torch.Tensor
-    current: torch.Tensor
-    depth: torch.Tensor | None = None  # [B, 2F, rows] encoded (side planes)
+from src.train.metrics import materialize, structure_metrics
+from src.train.optimization import (
+    adam,
+    build_ema,
+    step_optimizer,
+    update_ema,
+    validate_loss,
+)
+from src.train.sections import Pairs, RealCrops, sample_sections
 
 
 @dataclass
@@ -47,87 +34,6 @@ class StepInputs:
     conditions: dict  # denoiser inputs besides x_t, time and latent
     extra: dict = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
-
-
-def build_ema(model):
-    ema = copy.deepcopy(model)
-    ema.eval()
-    for parameter in ema.parameters():
-        parameter.requires_grad_(False)
-    return ema
-
-
-@torch.no_grad()
-def update_ema(ema, model, decay):
-    for ema_parameter, parameter in zip(
-        ema.parameters(), model.parameters(), strict=True
-    ):
-        ema_parameter.lerp_(parameter, 1.0 - decay)
-    for ema_buffer, buffer in zip(ema.buffers(), model.buffers(), strict=True):
-        ema_buffer.copy_(buffer)
-
-
-def build_critics(config):
-    """One pair critic per plane; side planes also read the row depths."""
-    critic = config.model.critic
-    channels = depth_channels(config.model.generator.depth_frequencies)
-    return nn.ModuleDict(
-        {
-            plane: PairCritic2D(
-                num_phases=config.data.num_phases,
-                channels=critic.channels,
-                embedding_channels=config.model.generator.embedding_channels,
-                depth_channels=0 if plane == "xy" else channels,
-                gradient_checkpointing=config.model.gradient_checkpointing,
-                pyramid_min_size=critic.pyramid_min_size,
-            )
-            for plane in PLANES
-            if plane in config.data.images
-        }
-    )
-
-
-def validate_loss(loss, name):
-    if not bool(torch.isfinite(loss.detach())):
-        raise FloatingPointError(f"non-finite {name} loss; optimizer was not stepped.")
-    return loss
-
-
-def step_optimizer(optimizer, scaler, name):
-    """Step unless the gradient is not finite (an error without AMP); return
-    whether it stepped and the gradient metrics."""
-    scaler.unscale_(optimizer)
-    grads = [
-        p.grad.detach().float()
-        for group in optimizer.param_groups
-        for p in group["params"]
-        if p.grad is not None
-    ]
-    if not grads:
-        raise RuntimeError(f"{name} has no gradients.")
-    dtype = wide_dtype(grads[0].device)
-    norm = torch.stack([torch.linalg.vector_norm(g, dtype=dtype) for g in grads]).norm()
-    finite = bool(torch.isfinite(norm))
-    if not finite and not scaler.is_enabled():
-        raise FloatingPointError(
-            f"non-finite {name} gradient; optimizer was not stepped."
-        )
-    scaler.step(optimizer)
-    return finite, {
-        f"gradient/{name}": norm if finite else None,
-        f"skipped/{name}": int(not finite),
-    }
-
-
-def sample_sections(volumes, axis, count, generator):
-    """count random sections normal to axis, the same ones of every volume
-    [B, C, D, H, W], and the batch index of each."""
-    dim = axis + 2
-    batch, size = volumes[0].shape[0], volumes[0].shape[dim]
-    choices = randint(batch * size, (count,), generator, volumes[0].device)
-    owners = choices // size
-    indices = (owners, slice(None), choices % size)
-    return tuple(volume.movedim(dim, 2)[indices] for volume in volumes), owners
 
 
 class Trainer:
@@ -167,9 +73,9 @@ class Trainer:
         self.diffusion = build_diffusion(config).to(self.device)
         betas = tuple(config.optim.adam_betas)
         self.optimizers = {
-            "generator": self._adam(self.denoiser, config.optim.generator_lr, betas),
+            "generator": adam(self.denoiser, config.optim.generator_lr, betas),
             **{
-                plane: self._adam(critic, config.optim.critic_lr, betas)
+                plane: adam(critic, config.optim.critic_lr, betas)
                 for plane, critic in self.critics.items()
             },
         }
@@ -183,10 +89,6 @@ class Trainer:
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.denoiser_amp)
         self.updates = {name: 0 for name in (*self.critics, "generator")}
         self.completed_steps = 0
-
-    @staticmethod
-    def _adam(module, lr, betas):
-        return torch.optim.Adam(module.parameters(), lr=lr, betas=betas, fused=True)
 
     def prepare(self, step, transition):
         raise NotImplementedError
@@ -396,8 +298,12 @@ class Trainer:
         for axis, plane in zip(self.axes, self.planes, strict=True):
             optimizer = self.optimizers[plane]
             optimizer.zero_grad(set_to_none=True)
-            losses, real_score, fake_score = self.critic_losses(
-                plane, transition, real[axis], fake[axis], gamma
+            losses, real_score, fake_score = critic_losses(
+                self.critics[plane],
+                real[axis],
+                fake[axis],
+                self.make_time(transition, len(real[axis].previous)),
+                gamma,
             )
             metrics[f"score/{plane}/real"] = real_score[0].detach().mean()
             metrics[f"score/{plane}/fake"] = fake_score[0].detach().mean()
@@ -416,38 +322,9 @@ class Trainer:
         metrics["loss/gradient_penalty"] = torch.stack(penalties).mean()
         return metrics
 
-    def critic_losses(self, plane, transition, real, fake, gamma):
-        """Adversarial and R1/R2 losses of one plane, with the real and fake scores."""
-        # Detached copies keep the shared pairs gradient-free for the generator.
-        real = Pairs(
-            real.previous.detach().requires_grad_(True),
-            real.current.detach(),
-            real.depth,
-        )
-        fake = Pairs(
-            fake.previous.detach().float().requires_grad_(True),
-            fake.current.detach().float(),
-            fake.depth,
-        )
-        critic = self.critics[plane]
-        real_score = self.score(critic, real, transition)
-        fake_score = self.score(critic, fake, transition)
-        losses = critic_objective(
-            relativistic_loss(real_score, fake_score),
-            real_score,
-            fake_score,
-            (real.previous,),
-            (fake.previous,),
-            gamma,
-        )
-        return losses, real_score, fake_score
-
     def score(self, critic, pairs, transition):
-        return critic(
-            pairs.previous,
-            pairs.current,
-            self.make_time(transition, len(pairs.previous)),
-            pairs.depth,
+        return score_pairs(
+            critic, pairs, self.make_time(transition, len(pairs.previous))
         )
 
     def update_generator(self, inputs, clean_probs, fake, real):
@@ -534,30 +411,3 @@ class Trainer:
             return {}
         real = {axis: crops.images for axis, crops in inputs.real.items()}
         return structure_metrics(clean_probs, real)
-
-
-def materialize(scalars):
-    """The scalars with each tensor turned into a Python number (one sync)."""
-    keys = [key for key, value in scalars.items() if isinstance(value, torch.Tensor)]
-    result = dict(scalars)
-    if not keys:
-        return result
-    device = scalars[keys[0]].device
-    dtype = wide_dtype(device)
-    numbers = (
-        torch.stack(
-            [
-                scalars[key].detach().to(device=device, dtype=dtype).reshape(())
-                for key in keys
-            ]
-        )
-        .cpu()
-        .tolist()
-    )
-    for key, number in zip(keys, numbers, strict=True):
-        kind = scalars[key].dtype
-        if kind == torch.bool:
-            result[key] = bool(number)
-        else:
-            result[key] = float(number) if kind.is_floating_point else int(number)
-    return result

@@ -5,7 +5,8 @@ import torch
 
 from src.api import LowResolutionAPI, PlaneAnchor
 from src.model.diffusion import Diffusion
-from src.sampling.guidance import Guidance, encode_anchors, place_anchors
+from src.sampling.anchors import encode_anchors, place_anchors
+from src.sampling.guidance import Guidance
 from src.sampling.plan import make_plan
 
 SHAPE = (6, 8, 10)

@@ -4,8 +4,8 @@ import torch
 import src.api
 from src.api import LowResolutionAPI, SuperResolutionAPI
 from src.data.depth import encode_depth
-from src.sampling.guidance import FractionTarget
 from src.sampling.inputs import TileInputs
+from src.sampling.targets import FractionTarget
 
 
 @pytest.fixture(scope="module")
