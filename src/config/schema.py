@@ -64,7 +64,7 @@ class Generator(Settings):
     )
     embedding_channels: PositiveInt = 128
     latent_channels: PositiveInt = 64
-    # Sine and cosine pairs of the depth encoding (src/model/layers.py).
+    # Sine and cosine pairs of the depth encoding (src/data/depth.py).
     depth_frequencies: PositiveInt = 4
 
 

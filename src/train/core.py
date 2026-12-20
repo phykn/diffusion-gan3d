@@ -391,7 +391,6 @@ class Trainer:
     def update_critics(self, transition, fake, real, scheduled):
         """Step every plane critic once; return the metrics."""
         gamma = self.config.loss.gradient_penalty * scheduled.penalty_scale
-        weight = 1.0 / len(self.axes)
         metrics = {}
         adversarial, penalties = [], []
         for axis, plane in zip(self.axes, self.planes, strict=True):
@@ -406,7 +405,7 @@ class Trainer:
             metrics[f"r1/{plane}"] = losses.r1.detach()
             metrics[f"r2/{plane}"] = losses.r2.detach()
             loss = validate_loss(losses.total, f"critic {plane}")
-            self.scaler.scale(loss * weight).backward()
+            self.scaler.scale(loss).backward()
             stepped, gradient = step_optimizer(optimizer, self.scaler, plane)
             metrics.update(gradient)
             if stepped:

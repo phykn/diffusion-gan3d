@@ -47,7 +47,7 @@ class SectionScore:
     sections against fixed real crops, each error over the real data's own
     split-half error ("structure"; lower is better)."""
 
-    def __init__(self, trainer):
+    def __init__(self, trainer, state=None):
         self.reference = build_reference(trainer.samplers)
         self.count = trainer.config.train.evaluation_volumes
         self.real, self.noise = {}, {}
@@ -55,14 +55,21 @@ class SectionScore:
             images = label_sections(plane["images"])
             self.real[axis] = section_statistics(images)
             self.noise[axis] = half_split_errors(images)
+        # SR scores the first volumes of the initial bank; a resume restores
+        # them, since its bank has been refreshed since.
         self.inputs = None
-        if trainer.config.stage == "sr":
+        if state is not None:
+            self.inputs = state["inputs"]
+        elif trainer.config.stage == "sr":
             bank = trainer.bank
             self.inputs = (
                 bank.volumes[: self.count].clone(),
                 bank.depth_origins[: self.count].clone(),
                 bank.depth_extents[: self.count].clone(),
             )
+
+    def state_dict(self):
+        return {"inputs": self.inputs}
 
     def depths(self):
         """The depth (origin, extent) of each scored volume, cycling over the

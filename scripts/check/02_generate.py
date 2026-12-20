@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
     add_generation_arguments,
+    depth_options,
     format_phases,
     non_negative_int,
     positive_int,
@@ -73,6 +74,7 @@ def check_generation(args):
         "seed": args.seed,
         "guidance": args.guidance,
         "fractions": args.fractions,
+        **depth_options(args),
     }
     if args.profile is not None:
         options["profile"] = load_profile(args.profile)

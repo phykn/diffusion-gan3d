@@ -26,6 +26,13 @@ def non_negative_float(value):
     return parsed
 
 
+def positive_float(value):
+    parsed = float(value)
+    if not 0.0 < parsed < float("inf"):
+        raise argparse.ArgumentTypeError("value must be finite and positive")
+    return parsed
+
+
 def positive_int(value):
     parsed = int(value)
     if parsed < 1:
@@ -89,12 +96,34 @@ def add_guidance_argument(parser, what="anchors and target fractions"):
     )
 
 
+def add_depth_arguments(parser):
+    parser.add_argument(
+        "--depth-origin",
+        type=float,
+        help="Source pixels from the coating surface to the volume's top row "
+        "(default: 0).",
+    )
+    parser.add_argument(
+        "--depth-extent",
+        type=positive_float,
+        help="Coating thickness in source pixels (default: the training side image "
+        "height; required when those heights differ).",
+    )
+
+
+def depth_options(args):
+    """The depth keywords of LowResolutionAPI.generate and SR refine."""
+    origin = 0.0 if args.depth_origin is None else args.depth_origin
+    return {"depth_origin": origin, "depth_extent": args.depth_extent}
+
+
 def add_generation_arguments(parser, *, guidance=True):
     """Flags shared by the LR checks."""
     add_run_argument(parser, "lr")
     add_seed_argument(parser)
     if guidance:
         add_guidance_argument(parser)
+    add_depth_arguments(parser)
     add_out_argument(parser)
     add_view_arguments(parser)
     add_device_argument(parser)

@@ -30,7 +30,9 @@ class TrainingRun:
         self.archived_step = None
         if payload is not None:
             trainer.load_state_dict(payload)
-        self.evaluate = SectionScore(trainer)
+        self.evaluate = SectionScore(
+            trainer, None if payload is None else payload["evaluation"]
+        )
 
     def train(self):
         trainer = self.trainer
@@ -110,6 +112,7 @@ class TrainingRun:
             "config": to_dict(trainer.config),
             "path_maps": self.path_maps,
             **trainer.state_dict(),
+            "evaluation": self.evaluate.state_dict(),
         }
         save_checkpoint(payload, self.root, self.current_export())
         self.archived_step = trainer.completed_steps

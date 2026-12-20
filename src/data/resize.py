@@ -44,13 +44,6 @@ def upsample_region(low_fractions, start, shape, scale):
     return high[(Ellipsis, *(slice(scale, scale + n) for n in shape))]
 
 
-def rebin_profile(profile, bins):
-    profile = profile.float()
-    if bins == profile.shape[-1]:
-        return profile
-    return _resize_axis(profile, -1, bins)
-
-
 def _shrink(fractions, shape):
     current = tuple(fractions.shape[2:])
     if all(old % new == 0 for old, new in zip(current, shape)):

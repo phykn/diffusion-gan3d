@@ -16,7 +16,13 @@ from src.train.run import resume_stage, train_stage
 from src.train.sr import corrupt_coarse
 
 TINY = Path(__file__).parents[1] / "fixtures" / "tiny"
-LOSSES = ("loss/generator", "loss/generator_total", "loss/critic", "loss/consistency")
+LOSSES = (
+    "loss/generator",
+    "loss/generator_total",
+    "loss/critic",
+    "loss/consistency",
+    "evaluation/structure",
+)
 
 
 def _losses(run_dir):
@@ -41,15 +47,19 @@ def test_a_copied_sr_export_refines_alone(tiny_sr_run, tmp_path):
 def test_sr_resume_matches_an_unbroken_run_without_the_lr_run(
     tiny_configs, tiny_lr_run, tmp_path
 ):
-    # The bank refreshes every step, so the bank must resume exactly too.
+    # The bank refreshes every step, so the bank and the scored SR inputs must
+    # resume exactly too.
     lr = Path(shutil.copytree(tiny_lr_run, tmp_path / "copy-lr"))
     config = change_setting(tiny_configs["sr"], "train.structure_every_steps", 0)
+    # Two steps before the resume, so the bank has been refreshed by then.
     whole = train_stage(
-        change_setting(config, "train.total_steps", 2), "cpu", tmp_path / "whole", lr
+        change_setting(config, "train.total_steps", 3), "cpu", tmp_path / "whole", lr
     )
-    first = train_stage(config, "cpu", tmp_path / "first", lr)
+    first = train_stage(
+        change_setting(config, "train.total_steps", 2), "cpu", tmp_path / "first", lr
+    )
     shutil.rmtree(lr)
-    stage, second = resume_stage(first, "cpu", tmp_path / "second", steps=2)
+    stage, second = resume_stage(first, "cpu", tmp_path / "second", steps=3)
     assert stage == "sr"
     assert read_export(second, "sr")["lr"]["stage"] == "lr"
     expected, before, after = _losses(whole), _losses(first), _losses(second)

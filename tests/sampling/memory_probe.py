@@ -49,9 +49,9 @@ def prepare(export, device, options):
         run = api.refine_probs if probabilities else api.refine
         return api, estimate, lambda: run(low, seed=0, **options)
     api = LowResolutionAPI(export, device=device)
-    patch = api.input_size
+    patch = api.lr_size
     anchors = [
-        PlaneAnchor(torch.randint(api.num_phases, (patch, patch)), 0, index)
+        PlaneAnchor(torch.randint(api.num_phases, (patch, patch)), "xy", index)
         for index in range(options.pop("anchors", 0))
     ]
     estimate = api.estimate_memory(

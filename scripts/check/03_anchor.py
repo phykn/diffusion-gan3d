@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
     add_generation_arguments,
+    depth_options,
     middle_slices,
     non_negative_int,
     prepare_check,
@@ -71,7 +72,6 @@ def parse_args(argv):
     )
     args = parser.parse_args(argv)
     args.axis = PLANES.index(args.plane)
-    args.depth_origin = 0.0
     if args.side is not None and args.anchor is None:
         parser.error("--side needs --anchor.")
     if args.anchor is not None:
@@ -86,7 +86,7 @@ def check_anchors(args, parser):
     anchors, indices, target, labels, source = build_anchors(args, api, parser)
     if indices:
         field("Guidance", f"{args.guidance:.2f}")
-    options = {"seed": args.seed + 1, "depth_origin": args.depth_origin}
+    options = {"seed": args.seed + 1, **depth_options(args)}
     status("Generating anchored sample")
     generated = api.generate(anchors, guidance=args.guidance, **options)
     # The same noise without anchors shows what the anchors changed.
@@ -157,10 +157,14 @@ def build_anchors(args, api, parser):
         target, labels, source = reference, None, None
     else:
         index = 0 if args.side == "start" else patch - 1
-        image, crop = load_anchor_image(args.anchor, api)
-        # A real xz/yz image puts the volume at the depth of its crop.
+        image, crop, height = load_anchor_image(args.anchor, api)
+        # A real xz/yz image puts the volume at the depth of its crop, in a
+        # coating as thick as the image, unless the flags say otherwise.
         if args.axis != 0:
-            args.depth_origin = float(crop[0])
+            if args.depth_origin is None:
+                args.depth_origin = float(crop[0])
+            if args.depth_extent is None:
+                args.depth_extent = float(height)
         indices = (index,)
         anchors = [PlaneAnchor(image, plane=args.plane, at=index)]
         labels = image.argmax(0)
@@ -175,7 +179,8 @@ def build_anchors(args, api, parser):
 
 
 def load_anchor_image(path, api):
-    """Center crop of one training patch, resized to the LR grid, and the crop."""
+    """Center crop of one training patch resized to the LR grid, the crop, and the
+    image height."""
     values = read_labels(path)
     height, width = values.shape
     size = api.sr_size
@@ -183,7 +188,7 @@ def load_anchor_image(path, api):
         raise ValueError(f"anchor image must contain a {size} x {size} crop.")
     top, left = (height - size) // 2, (width - size) // 2
     crop = torch.from_numpy(values[top : top + size, left : left + size].copy())
-    return api.prepare_image(crop.long()), (top, left, size, size)
+    return api.prepare_image(crop.long()), (top, left, size, size), height
 
 
 def select_indices(size, count):

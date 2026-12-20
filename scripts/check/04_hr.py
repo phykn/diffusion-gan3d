@@ -9,12 +9,14 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
+    add_depth_arguments,
     add_device_argument,
     add_guidance_argument,
     add_out_argument,
     add_run_argument,
     add_seed_argument,
     add_view_arguments,
+    depth_options,
     find_export,
     format_phases,
     non_negative_int,
@@ -46,6 +48,7 @@ def main(argv=None):
     add_device_argument(parser)
     add_seed_argument(parser)
     add_guidance_argument(parser, "LR anchors and target fractions")
+    add_depth_arguments(parser)
     parser.add_argument(
         "--tile-size",
         type=positive_int,
@@ -70,7 +73,13 @@ def check_refinement(args):
     tile_size, default_overlap = sr.default_tiling(args.tile_size)
     overlap = default_overlap if args.overlap is None else args.overlap
     status(f"Refining LR {tuple(low.shape[-3:])}")
-    high = sr.refine(low, seed=args.seed, tile_size=tile_size, overlap=overlap)
+    high = sr.refine(
+        low,
+        seed=args.seed,
+        tile_size=tile_size,
+        overlap=overlap,
+        **depth_options(args),
+    )
     fractional = low.ndim == 4
     low_labels = low.argmax(0) if fractional else low
     save_volume(low_labels, root / "lr.tiff")
@@ -144,7 +153,9 @@ def read_low_resolution(sr, args):
     if args.guidance is None:
         args.guidance = sr.lr.settings.guidance
     status("Generating LR")
-    low = sr.lr.generate_probs(seed=args.seed, guidance=args.guidance)
+    low = sr.lr.generate_probs(
+        seed=args.seed, guidance=args.guidance, **depth_options(args)
+    )
     gc.collect()
     empty_cache(sr.device)
     return low

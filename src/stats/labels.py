@@ -1,6 +1,5 @@
 import torch
 
-from src.data.resize import rebin_profile
 from src.device import assert_all, wide_dtype
 
 
@@ -48,14 +47,3 @@ def voxel_accuracy(actual, expected):
     if actual.shape != expected.shape:
         raise ValueError("actual and expected labels must have the same shape.")
     return float((actual == expected).to(wide_dtype(actual.device)).mean())
-
-
-def phase_profile(values, phases, bins=None):
-    """Phase fractions per z of [B, K, D, H, W] fractions or [B, D, H, W] labels."""
-    if values.ndim == 5:
-        result = values.float().mean((-1, -2))
-    else:
-        result = torch.stack(
-            [(values == phase).float().mean((-1, -2)) for phase in range(phases)], 1
-        )
-    return result if bins is None else rebin_profile(result, bins)

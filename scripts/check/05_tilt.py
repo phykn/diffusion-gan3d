@@ -7,9 +7,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
+    add_depth_arguments,
     add_device_argument,
     add_out_argument,
     add_seed_argument,
+    depth_options,
     find_export,
     non_negative_int,
     positive_int,
@@ -52,6 +54,7 @@ def main(argv=None):
         default=6,
         help="Volumes to generate with --run (default: 6).",
     )
+    add_depth_arguments(parser)
     add_seed_argument(parser)
     parser.add_argument(
         "--phases",
@@ -89,8 +92,8 @@ def check_tilt(args):
         volumes, depths = generate_volumes(args)
         generated += volumes
     stride = args.real_stride
-    # A height-conditioned sample covers only its own depths; compare the same
-    # depths of the real volumes.
+    # A generated sample covers only its own depths; compare the same depths of
+    # the real volumes, whose row 0 is the coating surface.
     real = [
         load_labels(path)[depths][::stride, ::stride, ::stride] for path in args.real
     ]
@@ -123,14 +126,19 @@ def generate_volumes(args):
     volumes = []
     status(f"Generating {args.samples} samples")
     for index in range(args.samples):
-        volumes.append(api.generate(seed=args.seed + index).numpy())
+        volumes.append(
+            api.generate(seed=args.seed + index, **depth_options(args)).numpy()
+        )
         emit(paint(f"  sample {index + 1}/{args.samples} done", "dim"))
-    return volumes, source_depths(api, len(volumes[0]))
+    origin = depth_options(args)["depth_origin"]
+    return volumes, source_depths(api, origin, len(volumes[0]))
 
 
-def source_depths(api, depth):
-    """Source z pixels of depth LR voxels from the coating surface (row 0)."""
-    return slice(0, round(depth * api.pixels_per_voxel))
+def source_depths(api, origin, depth):
+    """Source z pixels from origin covered by depth LR voxels; row 0 is the
+    coating surface."""
+    start = max(0, round(origin))
+    return slice(start, start + round(depth * api.pixels_per_voxel))
 
 
 def print_phase(phase, entry):

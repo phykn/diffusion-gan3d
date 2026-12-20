@@ -9,21 +9,6 @@ def section_pairs(images, dim, gap):
     return torch.einsum("bcrw,bdrw->brcd", left, right) / left.shape[-1]
 
 
-def volume_pairs(probs, axis, gap, preserve_height):
-    """Undirected pair tables along a volume axis: [B, K, K], or [B, D, K, K]."""
-    dim = axis + 2
-    length = probs.shape[dim] - gap
-    left = probs.narrow(dim, 0, length)
-    right = probs.narrow(dim, gap, length)
-    dims = (-2, -1) if preserve_height else (-3, -2, -1)
-    # Slice views avoid retaining a flattened volume copy for each axis/gap.
-    rows = [(phase * right).mean(dims) for phase in left.split(1, dim=1)]
-    pairs = torch.stack(rows, dim=1)
-    if preserve_height:
-        pairs = pairs.movedim(-1, 1)
-    return (pairs + pairs.transpose(-1, -2)) * 0.5
-
-
 def pair_correlations(probs, reach):
     """Sums of probs[:, p](x) * probs[:, q](x + o) over x, indexed [b, p, q, *o];
     a negative offset sits at its index modulo the padded size."""

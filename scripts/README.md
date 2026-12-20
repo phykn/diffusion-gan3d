@@ -34,6 +34,9 @@ python scripts/check/03_anchor.py --run my-run --anchor data/sample.png --plane 
   it and the overlap of `02` default to [config/gen.yaml](../config/gen.yaml). `02`
   keeps its default overlap below half a patch. SR tiles at its training size with a
   scale-aligned overlap. Anchor demos show controlled generation, not 3D accuracy.
+- `--depth-origin` and `--depth-extent` (`02–05`, source pixels) place the volume in
+  the coating; the extent defaults to the training side-image height and is required
+  when those heights differ. A real `xz`/`yz` anchor in `03` takes both from its image.
 - `--seed` works in `01–05`, `--device` in `02–05`; `--help` lists the rest.
 - `01` saves `crops.png`; `02` and `03` save `volume.tiff/png/json`, `02` also
   `seams.json` and `03` also `anchor.json` (and `volume_continuation.png` for a real
@@ -70,7 +73,7 @@ Sections are flipped at random in x and y, never in z; SR also flips its LR volu
 x and y, and adds Gaussian noise to them (`corruption`), whose level it is told.
 The device is CUDA, then MPS, then CPU unless `--device` is given.
 `train.mixed_precision` (default on) uses fp16 on CUDA and MPS in training and
-prediction; on MPS the training critics stay fp32. Gradient
+prediction, except critic updates, which stay fp32 for R1/R2. Gradient
 checkpointing is off; when memory is short, `model.gradient_checkpointing: true` under
 `tune.lr` or `tune.sr` trades some step time for less peak memory.
 
@@ -103,11 +106,11 @@ Depth (z) runs from the coating surface to the substrate. In every `xz` and `yz`
 - Hold one coating layer only, with its surface on the top row and the substrate side
   at the bottom. For a double-sided coating, flip the lower layer upside down and add
   it as another image.
-- The top row is z = 0. Each LR volume and each critic on a side plane reads the depth
+- The top row is z = 0. Each generated volume (LR and SR) and each critic on a side plane reads the depth
   of its rows as a sine-cosine encoding (`model.generator.depth_frequencies` pairs),
   from -1 at the top row to +1 at the bottom row of the image.
 - Images of one height let generation use it by default (`data.depth_extent`); with
-  several heights, give `depth_extent` at generation. A volume deeper than the coating
+  several heights, give `depth_extent` at generation (`--depth-extent` in the checks). A volume deeper than the coating
   keeps the depth of its nearest face beyond it.
 
 x and y are treated as statistically homogeneous: only depth enters the model.
