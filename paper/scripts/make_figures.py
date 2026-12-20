@@ -88,7 +88,7 @@ def render_figures(root, out):
     render_training_image(config, external["crop"], out)
     render_volume(volumes[0].numpy(), out / "02-generated-volume.png")
     render_sections(volumes[0], config, out)
-    render_training(results, run, config.burn_in.steps, out)
+    render_training(results, run, config.train.burn_in_steps, out)
     render_anchor(results, external, out)
     render_sr(read_results(root, "sr"), root, out)
     render_anode(read_results(root, "anode"), root, out)
@@ -430,7 +430,7 @@ def render_sr(results, root, out):
     cache = cache_dir(root, run)
     low = torch.load(cache / "lr.pt", weights_only=True)
     high = torch.load(cache / f"step{results['step']}.pt", weights_only=True)
-    render_sr_training(results, run, config.burn_in.steps, out)
+    render_sr_training(results, run, config.train.burn_in_steps, out)
     render_sr_sections(low[0], high[0], config, out)
     render_volume(high[0].numpy(), out / "sr-volume.png")
 

@@ -10,7 +10,6 @@ from pydantic import (
 )
 
 Plane = Literal["xy", "xz", "yz"]
-Probability = Annotated[float, Field(ge=0, le=1)]
 BelowOne = Annotated[float, Field(ge=0, lt=1)]
 Folders = Annotated[tuple[str, ...], Field(min_length=1)]
 
@@ -55,19 +54,41 @@ class Data(Settings):
         return self.sr_size // self.lr_size
 
 
+# Fixed settings, from the papers the method follows; not in the sample files.
+# Diffusion-GAN VP schedule (Xiao et al. 2022).
+BETA_MIN, BETA_MAX = 0.1, 20.0
+# Time/latent embedding widths of the denoiser and critics.
+EMBEDDING_CHANNELS = 128
+LATENT_CHANNELS = 64
+# Sine-cosine pairs of the depth encoding (src/data/depth.py).
+DEPTH_FREQUENCIES = 4
+# Smallest critic pyramid scale.
+PYRAMID_MIN_SIZE = 16
+# R3GAN optimizer and burn-in (Huang et al. 2024): Adam beta1 0, beta2 0.9 -> 0.99,
+# learning rate and R1/R2 weight to 1/4 and 1/10 over the burn-in.
+ADAM_BETA1 = 0.0
+BETA2_START, BETA2_END = 0.9, 0.99
+BURN_IN_LR_SCALE = 0.25
+BURN_IN_PENALTY_SCALE = 0.1
+# Gaps of the phase-pair statistics and the free error of each loss.
+TRANSITION_MAX_GAP = 8
+MIRROR_MAX_GAP = 4
+MIRROR_TOLERANCE = 0.02
+CONSISTENCY_TOLERANCE = 0.005
+# SR noise conditioning augmentation (Ho et al. 2022): with this probability the
+# coarse input gets noise of a level drawn from [0, CORRUPTION_STRENGTH].
+CORRUPTION_PROBABILITY = 0.5
+CORRUPTION_STRENGTH = 0.2
+
+
 class Generator(Settings):
     channels: tuple[Annotated[int, Field(ge=2)], ...] = Field(
         (16, 32, 64, 64), min_length=1
     )
-    embedding_channels: PositiveInt = 128
-    latent_channels: PositiveInt = 64
-    # Sine and cosine pairs of the depth encoding (src/data/depth.py).
-    depth_frequencies: PositiveInt = 4
 
 
 class Critic(Settings):
     channels: tuple[PositiveInt, ...] = Field((32, 64, 128, 256), min_length=2)
-    pyramid_min_size: int = Field(16, ge=2)
 
 
 class SRCritic(Critic):
@@ -76,8 +97,6 @@ class SRCritic(Critic):
 
 class DiffusionSchedule(Settings):
     num_steps: PositiveInt = 10
-    beta_min: NonNegativeFloat = 0.1
-    beta_max: NonNegativeFloat = 20.0
 
 
 class Model(Settings):
@@ -91,56 +110,27 @@ class SRModel(Model):
     critic: SRCritic = SRCritic()
 
 
-class RealTransition(Settings):
-    weight: NonNegativeFloat = 0.1
-    max_gap: PositiveInt = 8
-
-
-class MirrorBalance(Settings):
-    weight: NonNegativeFloat = 10.0
-    max_gap: PositiveInt = 4
-    tolerance: Probability = 0.02
-
-
-class Consistency(Settings):
-    weight: NonNegativeFloat = 10.0
-    tolerance: NonNegativeFloat = 0.005
-
-
 class Loss(Settings):
     # R1 and R2 share one weight (R3GAN).
     gradient_penalty: NonNegativeFloat = 0.5
-    real_transition: RealTransition = RealTransition()
-    mirror_balance: MirrorBalance = MirrorBalance()
+    real_transition: NonNegativeFloat = 0.1
+    mirror_balance: NonNegativeFloat = 10.0
 
 
 class SRLoss(Loss):
-    consistency: Consistency = Consistency()
+    consistency: NonNegativeFloat = 10.0
 
 
 class Optim(Settings):
-    generator_lr: NonNegativeFloat = 0.00016
-    critic_lr: NonNegativeFloat = 0.0001
+    # One rate for the generator and the critics (R3GAN).
+    lr: NonNegativeFloat = 0.0002
     ema_decay: BelowOne = 0.999
-    adam_betas: tuple[BelowOne, BelowOne] = (0.5, 0.9)
-
-
-class BurnIn(Settings):
-    """R3GAN burn-in: over `steps` the learning rates fall to lr_scale, the
-    gradient penalty to penalty_scale, and Adam beta2 rises to beta2."""
-
-    steps: NonNegativeInt = 5000
-    lr_scale: NonNegativeFloat = 0.25
-    penalty_scale: NonNegativeFloat = 0.1
-    beta2: BelowOne = 0.99
-
-
-class SRBurnIn(BurnIn):
-    steps: NonNegativeInt = 2500
 
 
 class Train(Settings):
     total_steps: PositiveInt = 10000
+    # R3GAN burn-in: cosine schedules over the first steps (src/train/burn_in.py).
+    burn_in_steps: NonNegativeInt = 5000
     real_batch_size: PositiveInt = 8
     volume_batch_size: PositiveInt = 1
     slice_pairs_per_plane: PositiveInt = 16
@@ -149,12 +139,12 @@ class Train(Settings):
     checkpoint_every_steps: PositiveInt = 2500
     structure_every_steps: NonNegativeInt = 250
     evaluation_volumes: NonNegativeInt = 8
-    mixed_precision: bool = True
     seed: NonNegativeInt = 0
 
 
 class SRTrain(Train):
     total_steps: PositiveInt = 5000
+    burn_in_steps: NonNegativeInt = 2500
     slice_pairs_per_plane: PositiveInt = 8
 
 
@@ -163,13 +153,6 @@ class LRBank(Settings):
 
     size: PositiveInt = 8
     refresh_every_steps: NonNegativeInt = 500
-
-
-class Corruption(Settings):
-    """Gaussian noise on the coarse SR input (noise conditioning augmentation)."""
-
-    probability: Probability = 0.5
-    strength: Probability = 0.2
 
 
 class Source(Settings):
@@ -184,7 +167,6 @@ class LRConfig(Settings):
     model: Model = Model()
     loss: Loss = Loss()
     optim: Optim = Optim()
-    burn_in: BurnIn = BurnIn()
     train: Train = Train()
 
     @property
@@ -203,10 +185,8 @@ class SRConfig(Settings):
     model: SRModel = SRModel()
     loss: SRLoss = SRLoss()
     optim: Optim = Optim()
-    burn_in: SRBurnIn = SRBurnIn()
     train: SRTrain = SRTrain()
     lr_bank: LRBank = LRBank()
-    corruption: Corruption = Corruption()
     source: Source = Source()
 
     @property

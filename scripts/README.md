@@ -59,11 +59,11 @@ the README training steps and checks on double-click in Finder, generating a sim
 sample's data first if it is missing;
 `STEPS=200 SR_STEPS=200 scripts/commands/train_real.command` makes a short trial.
 `--resume` continues one interrupted stage ([Save and resume](#save-and-resume)).
-During the first `burn_in.steps` steps (LR 5000, SR 2500) a cosine curve moves the
-learning rates to `burn_in.lr_scale` (0.25) of `optim.*_lr`, Adam β2 from
-`optim.adam_betas` to `burn_in.beta2` (0.99), the R1/R2 weight to
-`burn_in.penalty_scale` (0.1) of `loss.gradient_penalty`, and the EMA half-life from
-zero to that of `optim.ema_decay`, as in R3GAN.
+Adam runs with β1 = 0 and one learning rate `optim.lr` (2e-4) for the generator and
+the critics, as in R3GAN. During the first `train.burn_in_steps` steps (LR 5000, SR
+2500) a cosine curve moves that rate to 1/4, Adam β2 from 0.9 to 0.99, the R1/R2 weight
+`loss.gradient_penalty` to 1/10, and the EMA half-life from zero to that of
+`optim.ema_decay`.
 
 Both stages train the same way. Each step generates `train.volume_batch_size` volumes,
 each at the depth of a real side crop, and scores their noisy section pairs
@@ -72,10 +72,10 @@ every critic update. The generator loss is the mean critic score, real transitio
 (phase-pair statistics of real sections, at `t = 0`), and mirror balance (every `t`);
 SR adds consistency with its LR input. All weights are constant from the first step.
 Sections are flipped at random in x and y, never in z; SR also flips its LR volumes in
-x and y, and adds Gaussian noise to them (`corruption`), whose level it is told.
+x and y, and adds Gaussian noise to them, whose level it is told.
 The device is CUDA, then MPS, then CPU unless `--device` is given.
-`train.mixed_precision` (default on) uses fp16 on CUDA and MPS in training and
-prediction, except critic updates, which stay fp32 for R1/R2. Gradient
+CUDA and MPS use fp16 in training and prediction, except critic updates, which stay
+fp32 for R1/R2. Gradient
 checkpointing is off; when memory is short, `model.gradient_checkpointing: true` under
 `lr` or `sr` trades some step time for less peak memory.
 
@@ -94,6 +94,9 @@ A sample is one file in [config/samples/](../config/samples/); copy
   2. Sizes divisible by 8 suit the U-Net, which halves three times.
 - `lr` and `sr` hold the training settings of each stage, with the key paths of
   `train.yaml`. `real.yaml` lists all of them; `anode` and `particles` list none.
+  Settings fixed by the papers the method follows (noise schedule, Adam β, burn-in
+  scales, embedding widths, loss gaps and tolerances, SR noise) are constants at the
+  top of [src/config/schema.py](../src/config/schema.py), not sample keys.
 
 Code defaults ([src/config/schema.py](../src/config/schema.py)) fill what a sample
 leaves out.

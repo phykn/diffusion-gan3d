@@ -4,13 +4,20 @@ from pathlib import Path
 import torch
 
 from src.config.build import build_config, to_dict
+from src.config.schema import (
+    BETA_MAX,
+    BETA_MIN,
+    DEPTH_FREQUENCIES,
+    EMBEDDING_CHANNELS,
+    LATENT_CHANNELS,
+)
 from src.data.depth import depth_channels
 from src.model.denoiser import Denoiser3D
 from src.model.diffusion import Diffusion
 from src.storage import torch_save
 
 FORMAT = "diffusion-gan3d.export"
-VERSION = 4
+VERSION = 5
 STAGE_NAMES = {"lr": "LR", "sr": "SR"}
 
 
@@ -88,17 +95,16 @@ def build_denoiser(config):
     return Denoiser3D(
         num_phases=config.data.num_phases,
         channels=generator.channels,
-        embedding_channels=generator.embedding_channels,
-        latent_channels=generator.latent_channels,
-        depth_channels=depth_channels(generator.depth_frequencies),
+        embedding_channels=EMBEDDING_CHANNELS,
+        latent_channels=LATENT_CHANNELS,
+        depth_channels=depth_channels(DEPTH_FREQUENCIES),
         gradient_checkpointing=config.model.gradient_checkpointing,
         coarse_enabled=config.stage == "sr",
     )
 
 
 def build_diffusion(config):
-    diffusion = config.model.diffusion
-    return Diffusion(diffusion.num_steps, diffusion.beta_min, diffusion.beta_max)
+    return Diffusion(config.model.diffusion.num_steps, BETA_MIN, BETA_MAX)
 
 
 def check_lr_source(lr, sr):

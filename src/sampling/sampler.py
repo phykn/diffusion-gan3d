@@ -3,6 +3,7 @@ import math
 import torch
 from tqdm import tqdm
 
+from src.config.schema import LATENT_CHANNELS
 from src.device import gpu_amp
 from src.model.denoiser import Denoiser3D
 from src.rng import make_generator, randn
@@ -17,8 +18,8 @@ class Predictor:
         self.diffusion = diffusion
         self.device = device
         self.num_phases = config.data.num_phases
-        self.latent_channels = config.model.generator.latent_channels
-        self.amp = gpu_amp(config.train.mixed_precision, device)
+        self.latent_channels = LATENT_CHANNELS
+        self.amp = gpu_amp(device)
 
     def __call__(self, noisy, time, latent, **inputs):
         with torch.autocast(

@@ -3,6 +3,7 @@ import torch
 
 import src.api
 from src.api import LowResolutionAPI, SuperResolutionAPI
+from src.config.schema import DEPTH_FREQUENCIES
 from src.data.depth import encode_depth
 from src.sampling.inputs import TileInputs
 from src.sampling.targets import FractionTarget
@@ -46,7 +47,7 @@ def test_each_z_tile_gets_the_depth_of_its_rows(tiny_api, monkeypatch):
     tiny_api.generate(seed=0, depth_origin=origin, depth_extent=extent, **options)
     plan = tiny_api.plan(**options)
     spacing = tiny_api.pixels_per_voxel
-    frequencies = tiny_api.config.model.generator.depth_frequencies
+    frequencies = DEPTH_FREQUENCIES
     starts = sorted({tile.source[0].start for tile, _ in calls})
     assert len(starts) == 2
     for tile, result in calls:

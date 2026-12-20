@@ -3,6 +3,15 @@ from dataclasses import dataclass, field
 import torch
 
 from src.axes import PLANES
+from src.config.schema import (
+    ADAM_BETA1,
+    BETA2_START,
+    DEPTH_FREQUENCIES,
+    LATENT_CHANNELS,
+    MIRROR_MAX_GAP,
+    MIRROR_TOLERANCE,
+    TRANSITION_MAX_GAP,
+)
 from src.data.augment import flip_sections
 from src.data.crops import CropSampler
 from src.data.depth import encode_depth, voxel_depths
@@ -55,7 +64,7 @@ class Trainer:
         self.side_axes = tuple(axis for axis in self.axes if axis != 0)
         self.patch_size = config.patch_size
         self.num_phases = config.data.num_phases
-        self.frequencies = config.model.generator.depth_frequencies
+        self.frequencies = DEPTH_FREQUENCIES
         self.pixels_per_voxel = config.pixels_per_voxel
         self.samplers = {
             PLANES.index(plane): CropSampler(
@@ -71,21 +80,20 @@ class Trainer:
         self.ema = build_ema(self.denoiser)
         self.critics = critics.to(self.device)
         self.diffusion = build_diffusion(config).to(self.device)
-        betas = tuple(config.optim.adam_betas)
+        betas = (ADAM_BETA1, BETA2_START)
         self.optimizers = {
-            "generator": adam(self.denoiser, config.optim.generator_lr, betas),
+            "generator": adam(self.denoiser, config.optim.lr, betas),
             **{
-                plane: adam(critic, config.optim.critic_lr, betas)
+                plane: adam(critic, config.optim.lr, betas)
                 for plane, critic in self.critics.items()
             },
         }
-        mixed = config.train.mixed_precision
         # fp16 denoiser under the GradScaler on CUDA and MPS; the critics score
         # the generator's samples in fp16 on CUDA only: on MPS (torch 2.14) fp16
         # critics fault the GPU. Critic updates take R1/R2 every time and run
         # in fp32, where the double backward stays finite.
-        self.denoiser_amp = gpu_amp(mixed, self.device)
-        self.critic_amp = mixed and self.device.type == "cuda"
+        self.denoiser_amp = gpu_amp(self.device)
+        self.critic_amp = self.device.type == "cuda"
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.denoiser_amp)
         self.updates = {name: 0 for name in (*self.critics, "generator")}
         self.completed_steps = 0
@@ -172,10 +180,9 @@ class Trainer:
 
     def apply_burn_in(self, step):
         values = burn_in_values(self.config, step)
-        for name, optimizer in self.optimizers.items():
-            lr = values.generator_lr if name == "generator" else values.critic_lr
+        for optimizer in self.optimizers.values():
             for group in optimizer.param_groups:
-                group["lr"] = lr
+                group["lr"] = values.lr
                 group["betas"] = values.betas
         return values
 
@@ -250,7 +257,7 @@ class Trainer:
         return torch.full((batch,), transition, device=self.device, dtype=torch.long)
 
     def latent(self, batch):
-        channels = self.config.model.generator.latent_channels
+        channels = LATENT_CHANNELS
         return randn((batch, channels), self.random["train"], self.device)
 
     def noise(self, shape):
@@ -302,7 +309,7 @@ class Trainer:
                 self.critics[plane],
                 real[axis],
                 fake[axis],
-                self.make_time(transition, len(real[axis].previous)),
+                transition,
                 gamma,
             )
             metrics[f"score/{plane}/real"] = real_score[0].detach().mean()
@@ -321,11 +328,6 @@ class Trainer:
         metrics["loss/critic"] = torch.stack(adversarial).mean()
         metrics["loss/gradient_penalty"] = torch.stack(penalties).mean()
         return metrics
-
-    def score(self, critic, pairs, transition):
-        return score_pairs(
-            critic, pairs, self.make_time(transition, len(pairs.previous))
-        )
 
     def update_generator(self, inputs, clean_probs, fake, real):
         """Step the generator once; return whether it stepped and its metrics."""
@@ -362,8 +364,8 @@ class Trainer:
     def adversarial_loss(self, transition, fake, real):
         losses = [
             relativistic_loss(
-                self.score(self.critics[plane], fake[axis], transition),
-                self.score(self.critics[plane], real[axis], transition),
+                score_pairs(self.critics[plane], fake[axis], transition),
+                score_pairs(self.critics[plane], real[axis], transition),
             )
             for axis, plane in zip(self.axes, self.planes, strict=True)
         ]
@@ -372,8 +374,8 @@ class Trainer:
     def real_transition_term(self, inputs, clean_probs):
         """Real transitions of the clean prediction, at transition 0 only:
         there the prediction is the sample."""
-        real_transition = self.config.loss.real_transition
-        if not (real_transition.weight > 0 and inputs.transition == 0):
+        weight = self.config.loss.real_transition
+        if not (weight > 0 and inputs.transition == 0):
             return None, {}
         real, fake, real_depths, fake_depths = {}, {}, {}, {}
         count = self.config.train.slice_pairs_per_plane
@@ -389,21 +391,21 @@ class Trainer:
                 real_depths[axis] = crops.depths
                 fake_depths[axis] = inputs.depths[owners]
         value, metrics = real_transition_loss(
-            real, fake, real_transition.max_gap, real_depths, fake_depths
+            real, fake, TRANSITION_MAX_GAP, real_depths, fake_depths
         )
         metrics["loss/real_transition"] = value.detach()
-        return real_transition.weight * value, metrics
+        return weight * value, metrics
 
     def mirror_balance_term(self, clean_probs):
-        mirror_balance = self.config.loss.mirror_balance
-        if not mirror_balance.weight > 0:
+        weight = self.config.loss.mirror_balance
+        if not weight > 0:
             return None, {}
         # The x0 prediction of every transition must keep the mirror symmetry.
         value, metrics = mirror_balance_loss(
-            clean_probs, mirror_balance.max_gap, mirror_balance.tolerance
+            clean_probs, MIRROR_MAX_GAP, MIRROR_TOLERANCE
         )
         metrics["loss/mirror_balance"] = value.detach()
-        return mirror_balance.weight * value, metrics
+        return weight * value, metrics
 
     def measure_structure(self, step, inputs, clean_probs):
         every = self.config.train.structure_every_steps

@@ -13,7 +13,6 @@ def build_config(values):
     config = parse(CONFIG_TYPES[stage], values)
     _validate_sizes(config)
     _validate_model(config)
-    _validate_diffusion(config)
     _validate_depth(config)
     return config
 
@@ -79,12 +78,6 @@ def _validate_model(config):
         raise ValueError(
             "the patch size must be divisible by the generator's downsampling."
         )
-
-
-def _validate_diffusion(config):
-    schedule = config.model.diffusion
-    if not schedule.beta_min < schedule.beta_max:
-        raise ValueError("model.diffusion.beta_min must be below beta_max.")
 
 
 def _validate_depth(config):

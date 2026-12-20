@@ -16,13 +16,11 @@ def test_show_prints_both_stages(capsys):
     sr_config = yaml.safe_load(sr)
     # Features that are always on must be active in the resolved configs.
     for config in (lr_config, sr_config):
-        assert config["loss"]["mirror_balance"]["weight"] > 0
-        assert config["loss"]["real_transition"]["weight"] > 0
+        assert config["loss"]["mirror_balance"] > 0
+        assert config["loss"]["real_transition"] > 0
         assert config["loss"]["gradient_penalty"] > 0
-        assert config["model"]["generator"]["depth_frequencies"] > 0
         assert config["data"]["depth_extent"] is not None
-    assert sr_config["loss"]["consistency"]["weight"] > 0
-    assert sr_config["corruption"]["probability"] > 0
+    assert sr_config["loss"]["consistency"] > 0
     assert sr_config["stage"] == "sr"
 
 

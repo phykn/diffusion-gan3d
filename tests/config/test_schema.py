@@ -32,12 +32,8 @@ def test_defaults_and_round_trip():
         ({"train": {"total_steps": "many"}}, "train.total_steps"),
         ({"loss": {"gradient_penalty": -1.0}}, "loss.gradient_penalty"),
         ({"optim": {"ema_decay": 1.0}}, "optim.ema_decay"),
-        ({"loss": {"mirror_balance": {"wieght": 1.0}}}, "loss.mirror_balance.wieght"),
+        ({"loss": {"mirror_balnce": 1.0}}, "loss.mirror_balnce"),
         ({"model": {"critic": {"channels": [32]}}}, "model.critic.channels"),
-        (
-            {"model": {"diffusion": {"beta_min": 5.0, "beta_max": 5.0}}},
-            "model.diffusion.beta_min",
-        ),
         ({"data": _values()["data"] | {"sr_size": 24}}, "integer multiple"),
         ({"data": _values()["data"] | {"sr_size": 16}}, "integer multiple"),
         ({"data": _values()["data"] | {"images": {"xy": ["data"]}}}, "xz or yz"),

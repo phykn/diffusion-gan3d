@@ -3,6 +3,11 @@ from dataclasses import dataclass
 import torch
 from tqdm import trange
 
+from src.config.schema import (
+    CONSISTENCY_TOLERANCE,
+    CORRUPTION_PROBABILITY,
+    CORRUPTION_STRENGTH,
+)
 from src.data.augment import flip_volumes
 from src.data.crops import CropSampler
 from src.data.resize import resize_phases
@@ -165,9 +170,8 @@ class SRTrainer(Trainer):
         generator = self.random["bank"]
         indices = randint(len(self.bank.volumes), (batch,), generator)
         low = flip_volumes(self.bank.volumes[indices].to(self.device), generator)
-        corruption = config.corruption
         coarse, level = corrupt_coarse(
-            low, corruption.probability, corruption.strength, generator
+            low, CORRUPTION_PROBABILITY, CORRUPTION_STRENGTH, generator
         )
         depths = self.row_depths(
             self.bank.depth_origins[indices], self.bank.depth_extents[indices]
@@ -186,11 +190,10 @@ class SRTrainer(Trainer):
         )
 
     def objective(self, inputs, clean_probs):
-        consistency = self.config.loss.consistency
         value, error = consistency_loss(
-            clean_probs, inputs.extra["low"], consistency.tolerance
+            clean_probs, inputs.extra["low"], CONSISTENCY_TOLERANCE
         )
-        return consistency.weight * value, {
+        return self.config.loss.consistency * value, {
             "loss/consistency": value.detach(),
             "lr_mse": error.detach(),
         }

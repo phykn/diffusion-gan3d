@@ -4,6 +4,7 @@ its z rows, and for SR the coarse LR fractions on its grid."""
 import torch
 import torch.nn.functional as F
 
+from src.config.schema import DEPTH_FREQUENCIES
 from src.data.depth import check_extent, encode_depth, voxel_depths
 from src.data.resize import upsample_region
 
@@ -25,7 +26,7 @@ class DepthPlacement:
             raise ValueError("depth_origin must be a number (source pixels).")
         self.origin = float(origin)
         self.pixels_per_voxel = config.pixels_per_voxel
-        self.frequencies = config.model.generator.depth_frequencies
+        self.frequencies = DEPTH_FREQUENCIES
 
     def row_depths(self, first, rows, device="cpu"):
         """Depths [rows] in [-1, 1] of `rows` voxel rows from output row

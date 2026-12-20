@@ -21,8 +21,8 @@ def check_device(device):
     return device
 
 
-def gpu_amp(mixed_precision, device):
-    return mixed_precision and device.type in {"cuda", "mps"}
+def gpu_amp(device):
+    return device.type in {"cuda", "mps"}
 
 
 def assert_all(valid, message):
