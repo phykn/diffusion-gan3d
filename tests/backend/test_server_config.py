@@ -8,7 +8,7 @@ from app.backend.src.config import load_server_config
 from app.backend.src.schema import GenerateRequest, PrepareRequest
 
 CONFIG = load_server_config(
-    Path(__file__).resolve().parents[1] / "fixtures/config/backend.yaml"
+    Path(__file__).resolve().parents[1] / "fixtures/config/web.yaml"
 )
 
 

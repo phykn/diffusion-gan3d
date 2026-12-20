@@ -57,4 +57,6 @@ def save_yaml(path, data):
 
 
 def load_generation_settings():
-    return parse(GenerationSettings, load_yaml(PROJECT_ROOT / "config" / "gen.yaml"))
+    return parse(
+        GenerationSettings, load_yaml(PROJECT_ROOT / "config" / "generation.yaml")
+    )

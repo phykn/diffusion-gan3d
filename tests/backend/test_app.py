@@ -13,7 +13,7 @@ from app.backend.src.config import load_server_config
 from app.backend.src.pipeline import HighResolutionPipeline
 
 CONFIG = load_server_config(
-    Path(__file__).resolve().parents[1] / "fixtures/config/backend.yaml"
+    Path(__file__).resolve().parents[1] / "fixtures/config/web.yaml"
 )
 
 
@@ -46,7 +46,7 @@ class Recorder:
 
 def tiny_pipeline(run):
     pipeline = HighResolutionPipeline(run, device="cpu")
-    # config/gen.yaml's overlap 8 cannot tile the tiny 16-voxel LR patch.
+    # config/generation.yaml's overlap 8 cannot tile the tiny 16-voxel LR patch.
     pipeline.lr.settings = pipeline.lr.settings.model_copy(update={"overlap": 4})
     return pipeline
 
@@ -401,7 +401,7 @@ def test_resolved_limits_report_the_request_and_the_limit(
 def test_health_reports_settings_the_model_cannot_tile_with(
     service, pipeline, monkeypatch
 ):
-    # config/gen.yaml's own overlap 8 is half the tiny 16-voxel patch.
+    # config/generation.yaml's own overlap 8 is half the tiny 16-voxel patch.
     settings = pipeline.lr.settings.model_copy(update={"overlap": 8})
     monkeypatch.setattr(pipeline.lr, "settings", settings)
     with TestClient(create_app(inference=service, config=CONFIG)) as client:

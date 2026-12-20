@@ -4,7 +4,7 @@ from typing import Annotated
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.yaml"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "config" / "web.yaml"
 PositiveInt = Annotated[int, Field(gt=0, strict=True)]
 
 

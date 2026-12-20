@@ -41,7 +41,7 @@ def main(argv=None):
         "--overlap",
         type=non_negative_int,
         help="Voxels each block shares with its neighbor "
-        "(default: config/gen.yaml, below half a patch).",
+        "(default: config/generation.yaml, below half a patch).",
     )
     target = parser.add_mutually_exclusive_group()
     target.add_argument(

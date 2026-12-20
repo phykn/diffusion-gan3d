@@ -113,7 +113,7 @@ generation by posterior sampling (DPS); the model never trains on them:
   surface (default 0); rows beyond the coating keep the depth of its nearest face.
 
 Set the output with `blocks` or `shape`. Unset `guidance` and `overlap` come from
-[config/gen.yaml](config/gen.yaml). SR tiles at the training size (`tile_size` changes
+[config/generation.yaml](config/generation.yaml). SR tiles at the training size (`tile_size` changes
 it). `generate_probs` and `refine_probs` return phase fractions; `estimate_memory` and
 `check_memory` check a request against free memory.
 

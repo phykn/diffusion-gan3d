@@ -1,5 +1,5 @@
 output:
-  data_dir: data/generated/default
+  data_dir: data/generated/particles
   count: 25
 
 geometry:

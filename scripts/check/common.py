@@ -92,7 +92,7 @@ def add_guidance_argument(parser, what="anchors and target fractions"):
     parser.add_argument(
         "--guidance",
         type=non_negative_float,
-        help=f"DPS strength toward {what}; 0 turns it off (default: config/gen.yaml).",
+        help=f"DPS strength toward {what}; 0 turns it off (default: config/generation.yaml).",
     )
 
 
@@ -179,7 +179,7 @@ def prepare_output(args, script):
 
 
 def prepare_check(args, script, stage="lr"):
-    """The results folder, the export (args.weight) and config/gen.yaml, with
+    """The results folder, the export (args.weight) and config/generation.yaml, with
     unset --guidance taken from it."""
     prepare_output(args, script)
     args.weight = find_export(args.run, stage)

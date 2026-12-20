@@ -24,14 +24,14 @@ python scripts/check/03_anchor.py --run my-run --anchor data/sample.png --plane 
   grid. With more than one block, `02` writes `seams.json`: the phase-transition change
   across each inner seam against ordinary neighboring sections.
 - `02 --fractions F...` (one per phase, sum 1) or `02 --profile FILE` (a YAML profile,
-  or `scripts/simul/config_anode.yaml` for that simulation's depth targets) guides the
+  or `config/simul/anode.yaml` for that simulation's depth targets) guides the
   volume toward target phase fractions; the script prints the realized ones.
 - `03` anchors `--count` evenly spread sections of a generated reference (default 3), or,
   with `--anchor PNG`, the center crop of a real label image on the `--side start|end`
   boundary plane of `--plane xy|xz|yz`. A real `xz`/`yz` anchor puts the volume at the
   depth of its crop. Both compare the anchored sample with the same noise unanchored.
 - `--guidance` (`02–04`) is the DPS strength toward anchors and target fractions, 0 = off;
-  it and the overlap of `02` default to [config/gen.yaml](../config/gen.yaml). `02`
+  it and the overlap of `02` default to [config/generation.yaml](../config/generation.yaml). `02`
   keeps its default overlap below half a patch. SR tiles at its training size with a
   scale-aligned overlap. Anchor demos show controlled generation, not 3D accuracy.
 - `--depth-origin` and `--depth-extent` (`02–05`, source pixels) place the volume in
@@ -118,7 +118,7 @@ x and y are treated as statistically homogeneous: only depth enters the model.
 ## Web backend
 
 The web backend (`app/backend/run.py`) serves `GET /api/health`, `POST /api/prepare`, and
-`POST /api/generate`. Output limits are in [app/backend/config.yaml](../app/backend/config.yaml),
+`POST /api/generate`. Output limits are in [config/web.yaml](../config/web.yaml),
 and `--help` lists the host, port, and device options. Generation returns raw uint8 labels
 in `(z, y, x)` order with the shape in `X-Volume-Shape`. One block is `sr_size` voxels per
 edge at the source resolution. Anchors pick a plane (`xy`, `xz`, `yz`) and an index along
@@ -184,22 +184,22 @@ PNGs (`slices/0..2` for `xy`, `xz`, `yz`), and `simulation.yaml` (targets and me
 fractions) to the config's `output.data_dir`, under `data/generated/` in the shipped
 configs. Its `volumes/` and `slices/0..2` must be empty or absent. A sample trains on the
 slices by pointing `images` at `<data_dir>/slices/0`, `1`, and `2`, as
-[simul_anode.yaml](../config/samples/simul_anode.yaml) does.
+[anode.yaml](../config/samples/anode.yaml) does.
 
 - Default `kind: particles` ([geometry.py](simul/src/geometry.py)): elongated phase 2
   and spherical phase 1 particles. y and x wrap periodically, and z does too unless
   `radius_gradient` varies with height.
-- `kind: anode` ([anode.py](simul/src/anode.py), [config_anode.yaml](simul/config_anode.yaml)):
+- `kind: anode` ([anode.py](simul/src/anode.py), [anode.yaml](../config/simul/anode.yaml)):
   tilted graphite flakes (1) and silicon spheres (2) in pores (0). A `*_vf` list sets
   fractions at evenly spaced heights, enforced per slice. Each phase packs largest
   particles first, so particles keep their drawn sizes. Order bias alone cannot
   concentrate silicon once graphite fills the pores.
 
 ```bash
-python scripts/simul/run.py --config scripts/simul/config_anode.yaml
-python scripts/check/01_dataset.py --sample simul_anode
-python train.py simul_anode --run-dir "run/anode"
-python scripts/check/02_generate.py --run anode --profile scripts/simul/config_anode.yaml
+python scripts/simul/run.py --config config/simul/anode.yaml
+python scripts/check/01_dataset.py --sample anode
+python train.py anode --run-dir "run/anode"
+python scripts/check/02_generate.py --run anode --profile config/simul/anode.yaml
 python scripts/check/04_hr.py --run anode
 ```
 

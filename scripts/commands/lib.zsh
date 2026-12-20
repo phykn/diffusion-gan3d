@@ -51,7 +51,7 @@ check_lr() {
   step "Check anchors" $PY scripts/check/03_anchor.py --weight "$run-lr" --no-view
   if [[ $name == anode ]]; then
     local -a real
-    real=(data/generated/simul_anode/volumes/*.tiff)
+    real=(data/generated/anode/volumes/*.tiff)
     step "Check particle tilt vs real (top half)" $PY scripts/check/05_tilt.py \
       --weight "$run-lr" --real "${real[@]}" --real-stride 2
     step "Check particle tilt vs real (bottom half)" $PY scripts/check/05_tilt.py \
@@ -62,7 +62,6 @@ check_lr() {
 launch_training() {
   local name=$1 mode=$2 sample=$1 run lr
   local -a stage_flag extra_steps
-  [[ $name == anode ]] && sample=simul_anode
   if [[ $mode == sr ]]; then
     local -a candidates
     candidates=(run/*-${name}-lr(N/On[1]))
@@ -75,8 +74,8 @@ launch_training() {
       --run-dir "$run" ${SR_STEPS:+--sr-steps=$SR_STEPS}
   else
     run=$(new_run "$name")
-    if [[ $name == anode && ! -d data/generated/simul_anode/volumes ]]; then
-      step "Generate simulated anode data" $PY scripts/simul/run.py --config scripts/simul/config_anode.yaml
+    if [[ $name == anode && ! -d data/generated/anode/volumes ]]; then
+      step "Generate simulated anode data" $PY scripts/simul/run.py --config config/simul/anode.yaml
     fi
     step "Check training crops" $PY scripts/check/01_dataset.py --sample "$sample" --no-view
     local title="Train $run-lr"

@@ -22,7 +22,7 @@ class Settings(BaseModel):
 
 
 class GenerationSettings(Settings):
-    """config/gen.yaml: how strongly DPS follows anchors and target fractions,
+    """config/generation.yaml: how strongly DPS follows anchors and target fractions,
     and how many voxels neighbouring tiles share."""
 
     guidance: NonNegativeFloat

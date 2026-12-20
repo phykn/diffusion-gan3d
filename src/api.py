@@ -175,7 +175,7 @@ class LowResolutionAPI(_StageAPI):
         anchors: PlaneAnchor sections to follow. fractions: target phase
         fractions of the whole volume; profile: target fractions over depth
         (src/sampling/targets.py ProfileSpec). guidance: their DPS strength
-        (config/gen.yaml when None; 0 turns it off).
+        (config/generation.yaml when None; 0 turns it off).
         """
         return self._generate(anchors, probabilities=False, **options)
 
