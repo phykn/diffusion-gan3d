@@ -41,9 +41,6 @@ def run(args):
         path_field("Reuse finished", lr_dir)
     else:
         train_stage(configs["lr"], device, lr_dir)
-    if args.lr_only:
-        success(f"LR training finished: {lr_dir}")
-        return
     if is_done(sr_dir):
         section("SR training")
         path_field("Reuse finished", sr_dir)

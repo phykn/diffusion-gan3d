@@ -149,7 +149,6 @@ def _start(tiny_sample, run):
             str(tiny_sample),
             "--run-dir",
             str(run),
-            "--lr-only",
             "--steps",
             "100000",
             "--device",

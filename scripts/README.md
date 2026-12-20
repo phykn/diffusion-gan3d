@@ -56,7 +56,7 @@ python scripts/check/03_anchor.py --run my-run --anchor data/real/sample.png --p
 
 On macOS, `scripts/commands/train_<sample>.command` (`real`, `anode`, `particles`) runs
 the README training steps and checks on double-click in Finder, generating a simulated
-sample's data first if it is missing; the `_1st`/`_2nd` variants split LR and SR.
+sample's data first if it is missing;
 `STEPS=200 SR_STEPS=200 scripts/commands/train_real.command` makes a short trial.
 `--resume` continues one interrupted stage ([Save and resume](#save-and-resume)).
 During the first `burn_in.steps` steps (LR 5000, SR 2500) a cosine curve moves the

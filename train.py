@@ -35,11 +35,6 @@ def parse_args(argv=None):
             "finished stage (default: run/<YYYYMMDD-HHMM>-<sample>)."
         ),
     )
-    parser.add_argument(
-        "--lr-only",
-        action="store_true",
-        help="Stop after the LR stage; rerun without it and the same --run-dir for SR.",
-    )
     parser.add_argument("--steps", type=positive_int, help="LR total steps.")
     parser.add_argument("--sr-steps", type=positive_int, help="SR total steps.")
     parser.add_argument(
@@ -77,14 +72,6 @@ def parse_args(argv=None):
         args.resume = args.resume.expanduser()
     elif args.path_map:
         parser.error("--path-map requires --resume.")
-    if args.lr_only and (
-        args.resume is not None
-        or args.sr_steps is not None
-        or args.bank_size is not None
-    ):
-        parser.error("--lr-only trains a new LR stage; omit --resume and SR options.")
-    if args.lr_only and args.run_dir is None:
-        parser.error("--lr-only needs --run-dir NAME; SR then continues from NAME-lr.")
     if args.run_dir is not None:
         # Absolute, so the recorded source.lr_run is right from any directory.
         args.run_dir = args.run_dir.expanduser().resolve()

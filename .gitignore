@@ -1,39 +1,20 @@
 /.venv/
-/.github/workflows/
-
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.pytest-tmp*/
-.test-tmp*/
 .ruff_cache/
-.mypy_cache/
-.coverage
-htmlcov/
 
 /data/simul/
 /run/
 /checks/
-/temp/
-/visualize/
 /app/frontend/node_modules/
 /app/frontend/dist/
 
-*.bat
 *.command
 !/scripts/commands/*.command
 
 .DS_Store
-Thumbs.db
 
 # Local agent instructions
-AGENTS.md
-
-report.md
-/requirements-dev.txt
-
-# Local Claude Code instructions
 CLAUDE.md
-
-/.reference/
-/.venv
+AGENTS.md
