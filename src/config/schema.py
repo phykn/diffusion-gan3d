@@ -79,6 +79,11 @@ CONSISTENCY_TOLERANCE = 0.005
 # coarse input gets noise of a level drawn from [0, CORRUPTION_STRENGTH].
 CORRUPTION_PROBABILITY = 0.5
 CORRUPTION_STRENGTH = 0.2
+# RePaint (Lugmayr et al. 2022) with anchors: each guided step runs this many
+# times, the anchored voxels set to their noised values and the state noised
+# back one step between runs. Over 8 seeds 5 runs raised the anchor match from
+# 91.5% to 96.8% and evened the change next to the anchor planes; 10 added little.
+RESAMPLE_ROUNDS = 5
 
 
 class Generator(Settings):

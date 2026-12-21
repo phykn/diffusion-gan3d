@@ -89,6 +89,10 @@ class Guidance:
             self.anchors_per_tile.append(in_tile)
 
     @property
+    def has_anchors(self):
+        return self.strength > 0 and any(self.anchors_per_tile)
+
+    @property
     def is_active(self):
         return self.strength > 0 and (
             self.target is not None or any(self.anchors_per_tile)

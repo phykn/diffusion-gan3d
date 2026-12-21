@@ -96,7 +96,9 @@ high = sr.refine(labels, seed=1)  # (192, 128, 128) at the default 2x
 ```
 
 LR does the structure and every condition; SR only adds resolution. Conditions act at
-generation by posterior sampling (DPS); the model never trains on them:
+generation by posterior sampling (DPS); the model never trains on them. With anchors,
+each step also runs five times RePaint-style (the anchored voxels set to the noised anchor,
+then the state noised back), so anchored generation takes several times longer:
 
 - `anchors=[PlaneAnchor(image, plane="xz", at=10, position=None)]` follows a known
   section: `image` is LR labels or fractions (`lr.prepare_image` turns a source-resolution

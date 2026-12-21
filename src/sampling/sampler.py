@@ -3,7 +3,7 @@ import math
 import torch
 from tqdm import tqdm
 
-from src.config.schema import LATENT_CHANNELS
+from src.config.schema import LATENT_CHANNELS, RESAMPLE_ROUNDS
 from src.device import gpu_amp
 from src.model.denoiser import Denoiser3D
 from src.rng import make_generator, randn
@@ -115,59 +115,94 @@ class TileSampler:
         )
         slab = _BlendSlab(plan, num_phases, storage_device, guided=guide is not None)
         windows = {}
+        # RePaint resampling: with anchors, each guided step runs RESAMPLE_ROUNDS times.
+        rounds = RESAMPLE_ROUNDS if guide is not None and guide.has_anchors else 1
         with tqdm(total=timesteps, desc="Generate", disable=not progress) as bar:
             for transition in reversed(range(timesteps)):
-                time = torch.full((1,), transition, device=device, dtype=torch.long)
-                latent = randn((1, predictor.latent_channels), generator, device)
                 is_last_step = transition == 0
-                layer_start = 0
-                for index, tile in enumerate(tiles):
-                    noisy = state[(*BATCH_AND_CHANNELS, *tile.source)].to(device)
-                    tile_inputs = inputs(tile)
-                    tile_guide = None
-                    if guide is not None and not is_last_step:
-                        tile_guide = guide(index, tile, transition)
-                    guide_step = None
-                    if tile_guide is None:
-                        prediction = predictor(noisy, time, latent, **tile_inputs)
-                    else:
-                        prediction, guide_step = tile_guide(
-                            predictor, noisy, time, latent, tile_inputs
-                        )
-                    window_key = (tile.shape, tile.blend_widths)
-                    if window_key not in windows:
-                        windows[window_key] = build_tile_window(
-                            tile, plan.overlap, device
-                        )
-                    slab.add(tile, windows[window_key], prediction, guide_step)
-                    # Once the next z layer starts, no later tile reads this one.
-                    next_z = (
-                        tiles[index + 1].source[0].start
-                        if index + 1 < len(tiles)
-                        else plan.region_shape[0]
+                for round_index in range(1 if is_last_step else rounds):
+                    self._step(
+                        state,
+                        plan,
+                        slab,
+                        windows,
+                        transition,
+                        inputs,
+                        guide,
+                        output if is_last_step else None,
+                        generator,
                     )
-                    if next_z != tile.source[0].start:
-                        self._finish_layer(
-                            state,
-                            plan,
-                            tiles[layer_start : index + 1],
-                            slab,
-                            transition,
-                            next_z,
-                            output if is_last_step else None,
-                            generator,
-                        )
-                        layer_start = index + 1
+                    if round_index < rounds - 1 and not is_last_step:
+                        self._noise_back(state, transition, generator)
                 if step_hook is not None:
                     step_hook(transition)
                 bar.update()
         return output
 
+    def _step(
+        self, state, plan, slab, windows, transition, inputs, guide, output, generator
+    ):
+        """One reverse step of every tile: state x_t+1 becomes x_t, or the last
+        step writes the output."""
+        predictor = self.predictor
+        device = predictor.device
+        tiles = plan.tiles
+        time = torch.full((1,), transition, device=device, dtype=torch.long)
+        latent = randn((1, predictor.latent_channels), generator, device)
+        layer_start = 0
+        layer_guides = []
+        for index, tile in enumerate(tiles):
+            noisy = state[(*BATCH_AND_CHANNELS, *tile.source)].to(device)
+            tile_inputs = inputs(tile)
+            tile_guide = None
+            if guide is not None and output is None:
+                tile_guide = guide(index, tile, transition)
+            layer_guides.append(tile_guide)
+            guide_step = None
+            if tile_guide is None:
+                prediction = predictor(noisy, time, latent, **tile_inputs)
+            else:
+                prediction, guide_step = tile_guide(
+                    predictor, noisy, time, latent, tile_inputs
+                )
+            window_key = (tile.shape, tile.blend_widths)
+            if window_key not in windows:
+                windows[window_key] = build_tile_window(tile, plan.overlap, device)
+            slab.add(tile, windows[window_key], prediction, guide_step)
+            # Once the next z layer starts, no later tile reads this one.
+            next_z = (
+                tiles[index + 1].source[0].start
+                if index + 1 < len(tiles)
+                else plan.region_shape[0]
+            )
+            if next_z != tile.source[0].start:
+                self._finish_layer(
+                    state,
+                    plan,
+                    tiles[layer_start : index + 1],
+                    layer_guides,
+                    slab,
+                    transition,
+                    next_z,
+                    output,
+                    generator,
+                )
+                layer_start = index + 1
+                layer_guides = []
+
+    def _noise_back(self, state, transition, generator):
+        """x_t back to a fresh x_t+1 (the forward step q(x_t+1 | x_t))."""
+        diffusion = self.predictor.diffusion
+        alpha = float(diffusion.alphas[transition + 1])
+        beta = float(diffusion.betas[transition + 1])
+        noise = randn(state.shape, generator, state.device)
+        state.mul_(math.sqrt(alpha)).add_(noise, alpha=math.sqrt(beta))
+
     def _finish_layer(
-        self, state, plan, tiles, slab, transition, stop, output, generator
+        self, state, plan, tiles, guides, slab, transition, stop, output, generator
     ):
         diffusion = self.predictor.diffusion
-        for tile in tiles:
+        for tile, tile_guide in zip(tiles, guides, strict=True):
             finished = (slice(tile.source[0].start, stop), *tile.target[1:])
             for region, slab_region in slab.split(finished):
                 slab_region = (*BATCH_AND_CHANNELS, *slab_region)
@@ -182,10 +217,36 @@ class TileSampler:
                     )
                     if slab.guide_step is not None:
                         previous = previous - slab.guide_step[slab_region] / weights
+                    if tile_guide is not None and tile_guide.image is not None:
+                        previous = _replace_anchored(
+                            diffusion,
+                            previous,
+                            tile_guide,
+                            tile,
+                            region,
+                            transition,
+                            generator,
+                        )
                     state[state_region] = previous
                 else:
                     _write_output(output, region, clean, plan.offsets)
                 slab.clear(slab_region)
+
+
+def _replace_anchored(
+    diffusion, previous, tile_guide, tile, region, transition, generator
+):
+    """RePaint: anchored voxels of x_t take the anchor noised to step t."""
+    local = tuple(
+        slice(part.start - source.start, part.stop - source.start)
+        for part, source in zip(region, tile.source, strict=True)
+    )
+    image = tile_guide.image[(*BATCH_AND_CHANNELS, *local)].to(previous.device)
+    mask = tile_guide.mask[(*BATCH_AND_CHANNELS, *local)].to(previous.device)
+    noise = randn(image.shape, generator, previous.device)
+    states = torch.full((1,), transition, device=previous.device, dtype=torch.long)
+    known = diffusion.mix_noise(image, states, noise)
+    return torch.where(mask, known, previous)
 
 
 def _write_output(output, region, clean, offsets):
