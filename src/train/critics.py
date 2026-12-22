@@ -12,7 +12,7 @@ from src.train.sections import Pairs
 
 
 def build_critics(config):
-    """One pair critic per plane; side planes also read the row depths."""
+    """One pair critic per plane; side planes are conditioned on the row depths."""
     critic = config.model.critic
     channels = depth_channels(DEPTH_FREQUENCIES)
     return nn.ModuleDict(

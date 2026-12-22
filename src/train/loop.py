@@ -5,6 +5,7 @@ from threading import Event, current_thread, main_thread
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
 
+from src.axes import AXIS_NAMES
 from src.config.build import to_dict
 from src.config.io import save_yaml
 from src.console import paint, warning
@@ -100,7 +101,13 @@ class TrainingRun:
             step,
             {f"evaluation/{name}": value for name, value in scores.items()},
         )
-        tqdm.write(paint(f"step {step:>7}  structure {scores['structure']:.3f}", "dim"))
+        teeth = "  ".join(
+            f"{name} {scores[key]:.1f}"
+            for name in AXIS_NAMES
+            if scores.get(key := f"teeth_{name}") is not None
+        )
+        line = f"step {step:>7}  structure {scores['structure']:.3f}  teeth {teeth}"
+        tqdm.write(paint(line, "dim"))
 
     def archive(self):
         trainer = self.trainer

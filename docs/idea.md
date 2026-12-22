@@ -145,12 +145,13 @@
 
 ## 모델 확인 항목
 
-- FIB-SEM으로 확인
+- FIB-SEM으로 확인 (`scripts/check/06_truth.py`)
   - 축 일치 손실(group statistics)을 뺀 영향. 평면마다 real transitions가 그 역할을 맡음
   - real transitions 손실의 효과
   - SR coarse 입력에 가우시안 노이즈를 섞는 방식의 효과
   - SR이 LR 배열을 조금씩 바꾸는 것(LR 일치율 약 98.5%)이 tortuosity에 주는 영향
   - 여러 타일에 걸친 anchor의 결과
+  - 가까이 있는 큰 입자가 LR에서 붙는 정도(particles에서 128³당 200 voxel 이상 연결 성분 수, 블록 6개 평균: 정답 40, LR 31, SR 26. 재학습 뒤 다시 잼)
   - 학습 데이터 범위를 크게 벗어난 목표 분율에서 구조가 자연스러운지
   - 분율 DPS가 후반에 목표를 넘어 흔들리는지. 흔들리면 σ² 배율이나 마지막 몇 스텝 끄기 검토(지금 σ_t 배율은 t = 9..1에서 1.0 → 0.58로만 줄어듦)
 - 나중에 설정값으로 비교
@@ -159,7 +160,6 @@
   - 노이즈 일정: 먼저 shift(Chen 2023) 시험
   - 스텝당 볼륨 수(`volume_batch_size`)
 - 만들 것
-  - 성공 기준(실제 3D 대비 축별 tortuosity 오차 5% 이내)을 재는 검증 스크립트. tortuosity 계산은 `src/stats/volume.py`
   - `paper/README.md`와 `paper/assets/`: 재학습한 뒤 다시 만듦
   - 여러 타일을 묶어 한 번에 넣는 속도 개선: 큰 볼륨 생성이 불편해질 때
 

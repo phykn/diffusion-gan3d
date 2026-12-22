@@ -11,7 +11,7 @@ from src.export import STAGE_NAMES
 from src.storage import torch_save
 
 FORMAT = "diffusion-gan3d.train"
-VERSION = 4
+VERSION = 5
 
 
 def save_checkpoint(payload, root, export_payload):

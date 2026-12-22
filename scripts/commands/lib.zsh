@@ -56,6 +56,21 @@ check_lr() {
   fi
 }
 
+# check_truth NAME RUN: a simulated sample has real 3D volumes to compare SR with.
+check_truth() {
+  local name=$1 run=$2 origin
+  local -a real origins
+  real=(data/simul/$name/volumes/*.tiff(N))
+  (( $#real )) || return 0
+  origins=(0)
+  # Both halves of the depth-graded coating.
+  [[ $name == anode ]] && origins=(0 128)
+  for origin in $origins; do
+    step "Compare with real 3D (depth $origin)" $PY scripts/check/06_truth.py \
+      --run "$run-sr" --depth-origin $origin --real "${real[@]}"
+  done
+}
+
 # launch_training NAME: generate missing simulated data, train LR then SR, run the checks.
 launch_training() {
   local name=$1 run
@@ -69,5 +84,6 @@ launch_training() {
     --run-dir "$run" ${STEPS:+--steps=$STEPS} ${SR_STEPS:+--sr-steps=$SR_STEPS}
   check_lr "$name" "$run"
   step "Check SR generation" $PY scripts/check/04_hr.py --run "$run-sr"
+  check_truth "$name" "$run"
   finish 0 Done "LR model" "$run-lr" "SR model" "$run-sr" Checks checks/
 }

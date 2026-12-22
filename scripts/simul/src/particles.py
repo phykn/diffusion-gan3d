@@ -1,6 +1,11 @@
 import numpy as np
 
-from scripts.simul.src.packing import make_shape, pack_phases
+from scripts.simul.src.packing import (
+    SHAPE_LIBRARY,
+    make_shape,
+    pack_phases,
+    subvoxel_shift,
+)
 
 BIG, SMALL = 2, 1
 
@@ -15,13 +20,17 @@ def pack_particles(
     """
     rng = np.random.default_rng() if rng is None else rng
     short = big_radius / big_elongation ** (1 / 3)
-    big = make_shape(np.array((short * big_elongation, short, short)))
-    small = make_shape(np.full(3, float(small_radius)))
+    big = shape_library(np.array((short * big_elongation, short, short)), rng)
+    small = shape_library(np.full(3, float(small_radius)), rng)
     return pack_phases(
         size,
-        (("big", BIG, big_vf, [big]), ("small", SMALL, small_vf, [small])),
+        (("big", BIG, big_vf, big), ("small", SMALL, small_vf, small)),
         rng,
     )
+
+
+def shape_library(axes, rng):
+    return [make_shape(axes, shift=subvoxel_shift(rng)) for _ in range(SHAPE_LIBRARY)]
 
 
 def check_particles(size, big_radius, big_elongation, big_vf, small_radius, small_vf):

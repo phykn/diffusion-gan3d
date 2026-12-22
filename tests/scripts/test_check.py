@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from src.export import VERSION, read_export
+from src.storage import save_volume
 
 ROOT = Path(__file__).parents[2]
 CHECK = ROOT / "scripts" / "check"
@@ -163,3 +164,17 @@ def test_tilt(tiny_lr_run, tiny_anode, tiny_anode_lr_run, tmp_path):
     )
     report = json.loads((out / "report.json").read_text())
     assert all("real" in entry for entry in report["phases"].values())
+
+
+def test_truth(tiny_sr_run, tmp_path):
+    real = tmp_path / "real.tiff"
+    labels = torch.zeros(32, 64, 32, dtype=torch.uint8)
+    labels[:, ::4, ::4] = 1
+    save_volume(labels, real)
+    out = tmp_path / "out"
+    common = ("--run", tiny_sr_run, "--device", "cpu", "--samples", 2)
+    run("06_truth", *common, "--real", real, "--out", out)
+    assert files(out) == {"report.json", "hr_000.tiff", "hr_001.tiff"}
+    report = json.loads((out / "report.json").read_text())
+    assert len(report["real_blocks"]) == 2
+    assert report["tortuosity"]["z"]["real"]["mean"] == pytest.approx(1.0, abs=0.01)

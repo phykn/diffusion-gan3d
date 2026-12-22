@@ -205,6 +205,7 @@ def test_side_critic_reads_the_depth_of_its_rows():
     with torch.no_grad():
         for block in critic.blocks:
             block.conv2.weight.normal_()
+        critic.depth_projection.weight.normal_()
     x = torch.randn(1, 3, 8, 8)
     time = torch.zeros(1, dtype=torch.long)
     depth = torch.rand(1, 2, 8)

@@ -9,5 +9,5 @@ geometry:
   big_radius: 20
   big_elongation: 3.0
   big_vf: 0.33
-  small_radius: 10
+  small_radius: 10.25
   small_vf: 0.12

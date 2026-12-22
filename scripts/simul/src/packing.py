@@ -47,17 +47,17 @@ def vf_profile(size, padding, fraction):
     return np.interp(height, np.linspace(0.0, 1.0, len(points)), points)
 
 
-def make_shape(axes, rotation=np.eye(3), min_section=0):
-    """(voxel offsets, inscribed radius) of a rotated ellipsoid.
+def make_shape(axes, rotation=np.eye(3), min_section=0, shift=np.zeros(3)):
+    """(voxel offsets, inscribed radius) of a rotated ellipsoid centered at shift.
 
     Along each axis, every voxel layer keeps only its largest 2D component, and
     layers smaller than min_section voxels are dropped, so axis-aligned slices
     of the particle never show specks from rims, tips, or digital staircases.
     """
-    bound = int(np.ceil(axes.max()))
+    bound = int(np.ceil(axes.max() + np.abs(shift).max()))
     grid = np.arange(-bound, bound + 1, dtype=np.int32)
     offsets = np.stack(np.meshgrid(grid, grid, grid, indexing="ij"), -1).reshape(-1, 3)
-    body = offsets @ rotation
+    body = (offsets - shift) @ rotation
     mask = (np.sum((body / axes) ** 2, axis=1) <= 1.0 + 1e-12).reshape((len(grid),) * 3)
     if min_section > 0:
         # Two rounds, since trimming one axis can shrink layers of another.
@@ -72,6 +72,13 @@ def make_shape(axes, rotation=np.eye(3), min_section=0):
                         layer[...] = (labels == largest + 1) & keep
     # A sphere this size sits inside the digital shape whatever its rotation.
     return offsets[mask.ravel()], max(0.8 * axes.min() - 1.0, 0.0)
+
+
+def subvoxel_shift(rng):
+    """A random center inside its voxel. Centers on voxel middles would make
+    every unrotated particle an odd number of voxels wide; a whole diameter would
+    then make nearly all of them that wide, so unrotated radii are best fractional."""
+    return rng.uniform(-0.5, 0.5, 3)
 
 
 def nonempty(shapes, name):

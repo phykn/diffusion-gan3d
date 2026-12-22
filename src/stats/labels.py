@@ -41,6 +41,16 @@ def _label_chunks(values, num_phases):
             pending.extend(part.split((part.shape[axis] + 1) // 2, dim=axis))
 
 
+def tooth_rate(labels, axis):
+    """One-voxel runs along axis per phase boundary, 0 when nothing changes:
+    a jagged surface has more of them than the real structure."""
+    labels = torch.as_tensor(labels).movedim(axis, 0)
+    changes = labels[1:] != labels[:-1]
+    boundaries = int(changes.sum())
+    teeth = int((changes[1:] & changes[:-1]).sum())
+    return teeth / max(boundaries, 1)
+
+
 def voxel_accuracy(actual, expected):
     actual = phase_labels(actual)
     expected = phase_labels(expected).to(actual.device)

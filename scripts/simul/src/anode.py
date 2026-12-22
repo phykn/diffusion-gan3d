@@ -5,6 +5,7 @@ from scripts.simul.src.packing import (
     make_shape,
     nonempty,
     pack_phases,
+    subvoxel_shift,
     vf_profile,
 )
 
@@ -104,14 +105,17 @@ def graphite_shapes(radius, aspect, tilt, spread, min_section, rng):
     for _ in range(SHAPE_LIBRARY):
         major = radius * rng.lognormal(0.0, spread)
         axes = np.array((major * aspect, major, major * rng.uniform(*FLAKE_WIDTH)))
-        shapes.append(make_shape(axes, flake_rotation(tilt, rng), min_section))
+        rotation = flake_rotation(tilt, rng)
+        shapes.append(make_shape(axes, rotation, min_section, subvoxel_shift(rng)))
     return nonempty(shapes, "graphite")
 
 
 def silicon_shapes(radius, spread, min_section, rng):
     shapes = [
         make_shape(
-            np.full(3, radius * rng.lognormal(0.0, spread)), np.eye(3), min_section
+            np.full(3, radius * rng.lognormal(0.0, spread)),
+            min_section=min_section,
+            shift=subvoxel_shift(rng),
         )
         for _ in range(SHAPE_LIBRARY)
     ]

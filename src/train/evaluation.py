@@ -4,11 +4,13 @@ the export is always the last EMA."""
 import numpy as np
 import torch
 
+from src.axes import AXIS_NAMES, PLANE_DIRECTIONS, PLANES
 from src.data.resize import downsample
 from src.rng import make_generator
 from src.sampling.inputs import DepthPlacement, TileInputs
 from src.sampling.plan import choose_sr_margin, make_plan
 from src.sampling.sampler import Predictor, TileSampler
+from src.stats.labels import tooth_rate
 from src.stats.sections import (
     SectionErrors,
     compare_sections,
@@ -45,16 +47,21 @@ def build_reference(samplers):
 class SectionScore:
     """Two-point correlation, chord lengths and cluster splits of generated
     sections against fixed real crops, each error over the real data's own
-    split-half error ("structure"; lower is better)."""
+    split-half error ("structure"; lower is better), and the one-voxel teeth
+    along each axis over those of the real crops ("teeth"; 1 matches)."""
 
     def __init__(self, trainer, state=None):
         self.reference = build_reference(trainer.samplers)
         self.count = trainer.config.train.evaluation_volumes
         self.real, self.noise = {}, {}
+        real_teeth = []
         for axis, plane in self.reference.items():
             images = label_sections(plane["images"])
             self.real[axis] = section_statistics(images)
             self.noise[axis] = half_split_errors(images)
+            # Not from images: their random tie-breaking adds teeth of its own.
+            real_teeth.append(section_teeth(plane["images"], axis))
+        self.real_teeth = mean_by_direction(real_teeth)
         # SR scores the first volumes of the initial bank; a resume restores
         # them, since its bank has been refreshed since.
         self.inputs = None
@@ -125,13 +132,13 @@ class SectionScore:
     def score(self, volumes):
         """Section errors of uint8 label volumes against the reference."""
         errors = {name: [] for name in SectionErrors._fields}
-        structure = []
+        structure, teeth = {}, []
         for axis, plane in self.reference.items():
             fake = pick_sections(volumes, axis, plane["images"].shape[1])
             values = compare_sections(self.real[axis], section_statistics(fake))
             for name, value in values._asdict().items():
                 errors[name].append(value)
-            structure.append(
+            structure[PLANES[axis]] = float(
                 np.mean(
                     [
                         value / scale
@@ -139,10 +146,33 @@ class SectionScore:
                     ]
                 )
             )
+            teeth.append(section_teeth(fake, axis))
+        teeth = mean_by_direction(teeth)
         return {
             **{name: float(np.mean(values)) for name, values in errors.items()},
-            "structure": float(np.mean(structure)),
+            "structure": float(np.mean(list(structure.values()))),
+            **{f"structure_{plane}": value for plane, value in structure.items()},
+            **{
+                f"teeth_{name}": teeth[name] / real if real else None
+                for name, real in self.real_teeth.items()
+            },
         }
+
+
+def section_teeth(sections, axis):
+    """The tooth rate of one plane's one-hot sections along its two directions."""
+    labels = sections.argmax(1)
+    directions = PLANE_DIRECTIONS[PLANES[axis]]
+    return {name: tooth_rate(labels, dim) for dim, name in enumerate(directions, 1)}
+
+
+def mean_by_direction(planes):
+    """Mean rate per axis over the planes that contain it."""
+    return {
+        name: float(np.mean([rates[name] for rates in planes if name in rates]))
+        for name in AXIS_NAMES
+        if any(name in rates for rates in planes)
+    }
 
 
 def pick_sections(volumes, axis, phases):
