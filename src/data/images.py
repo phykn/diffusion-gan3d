@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from functools import cache
 
 import numpy as np
 from PIL import Image
@@ -8,34 +9,36 @@ from src.axes import PLANES
 
 @dataclass(frozen=True)
 class PlaneImages:
+    """One plane's label images and their files, grouped by folder."""
+
     paths: tuple
     images: tuple
 
+    def files(self):
+        """(path, image) of every folder in turn."""
+        for paths, images in zip(self.paths, self.images):
+            yield from zip(paths, images)
+
 
 def load_images(folders_by_plane, num_phases):
+    @cache  # Planes may share a folder.
+    def read_folder(folder):
+        paths = list_images(folder)
+        return paths, tuple(read_labels(path, num_phases) for path in paths)
+
     planes = {}
-    already_read = {}
     for plane in PLANES:
         if plane not in folders_by_plane:
             continue
-        folders = folders_by_plane[plane]
-        if len({folder.resolve() for folder in folders}) != len(folders):
+        folders = [folder.resolve() for folder in folders_by_plane[plane]]
+        if len(set(folders)) != len(folders):
             raise ValueError(f"{plane} folders must not contain duplicates.")
-        paths_per_folder, images_per_folder = [], []
-        for folder in folders:
-            key = folder.resolve()
-            if key not in already_read:
-                paths = list_images(folder)
-                images = tuple(read_labels(path, num_phases) for path in paths)
-                already_read[key] = paths, images
-            paths, images = already_read[key]
-            paths_per_folder.append(paths)
-            images_per_folder.append(images)
-        planes[plane] = PlaneImages(tuple(paths_per_folder), tuple(images_per_folder))
+        planes[plane] = PlaneImages(*zip(*map(read_folder, folders)))
     return planes
 
 
 def list_images(folder):
+    """The image files directly in folder, by name."""
     if not folder.is_dir():
         raise FileNotFoundError(f"image folder does not exist: {folder}")
     paths = tuple(
@@ -52,6 +55,7 @@ def list_images(folder):
 
 
 def read_labels(path, num_phases=None):
+    """A label image [H, W], uint8; with num_phases its labels must be below it."""
     try:
         with Image.open(path) as image:
             if getattr(image, "n_frames", 1) != 1:
@@ -71,15 +75,15 @@ def read_labels(path, num_phases=None):
 
 
 def infer_num_phases(planes):
+    """The largest label plus one; every smaller label must appear somewhere."""
     label_seen = np.zeros(256, dtype=bool)
     largest, largest_path = -1, None
     for plane in planes.values():
-        for images, paths in zip(plane.images, plane.paths):
-            for image, path in zip(images, paths):
-                labels = np.unique(image)
-                label_seen[labels] = True
-                if labels[-1] > largest:
-                    largest, largest_path = int(labels[-1]), path
+        for path, image in plane.files():
+            labels = np.unique(image)
+            label_seen[labels] = True
+            if labels[-1] > largest:
+                largest, largest_path = int(labels[-1]), path
     missing = np.flatnonzero(~label_seen[:largest])
     if missing.size:
         raise ValueError(
@@ -88,13 +92,3 @@ def infer_num_phases(planes):
             f"Largest label in: {largest_path}"
         )
     return largest + 1
-
-
-def list_side_images(planes):
-    return [
-        image
-        for name, plane in planes.items()
-        if name != PLANES[0]
-        for images in plane.images
-        for image in images
-    ]

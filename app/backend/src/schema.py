@@ -5,6 +5,7 @@ import torch
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from src.api import PlaneAnchor
+from src.sampling.checks import parse_shape
 
 Dimension = Annotated[int, Field(ge=1, strict=True)]
 Index = Annotated[int, Field(ge=0, strict=True)]
@@ -40,10 +41,6 @@ def check_image_size(image, maximum):
     first = image_planes(image)[0]
     if max(len(first), len(first[0])) > maximum:
         raise ValueError("image dimensions exceed the server size limit")
-
-
-def as_shape(value):
-    return (value,) * 3 if isinstance(value, int) else value
 
 
 class Request(BaseModel):
@@ -89,11 +86,12 @@ class GenerateRequest(Request):
             anchor.check_limits(cfg)
         # Reject huge requests before planning; app.py checks the resolved shape.
         if self.shape is not None:
-            shape = as_shape(self.shape)
+            shape = parse_shape(self.shape, "shape")
             if max(shape) > cfg.max_size or math.prod(shape) > cfg.max_voxels:
                 raise ValueError("shape exceeds the server limit")
-        if self.blocks is not None and max(as_shape(self.blocks)) > cfg.max_blocks:
-            raise ValueError("block count exceeds the server limit")
+        if self.blocks is not None:
+            if max(parse_shape(self.blocks, "blocks")) > cfg.max_blocks:
+                raise ValueError("block count exceeds the server limit")
 
     def targets(self):
         """The LR options that steer generation, as LowResolutionAPI takes them."""

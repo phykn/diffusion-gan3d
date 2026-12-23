@@ -4,6 +4,7 @@ from src.device import assert_all
 
 
 def encode_phases(labels, num_phases):
+    """Integer labels [B, *grid] as one-hot float32 fractions [B, K, *grid]."""
     if labels.is_floating_point() or labels.is_complex() or labels.dtype == torch.bool:
         raise ValueError("phase labels must have an integer dtype.")
     labels = labels.to(torch.int64)

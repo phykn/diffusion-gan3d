@@ -5,6 +5,8 @@ from src.device import adaptive_pool, wide_dtype
 
 
 def resize_phases(fractions, shape):
+    """Phase fractions [B, K, *grid] on a grid of `shape`: area averages along
+    the axes that shrink, then linear interpolation along those that grow."""
     shape = tuple(shape)
     current = tuple(fractions.shape[2:])
     shrunk = tuple(min(new, old) for new, old in zip(shape, current, strict=True))
@@ -21,27 +23,34 @@ def downsample(fractions, shape):
     return resize_phases(fractions.float(), shape)
 
 
+def downsample_labels(labels, num_phases, shape):
+    """Phase fractions [K, *shape] of a label volume. One phase at a time: the
+    one-hot volume would take K times the memory."""
+    phases = [
+        downsample((labels == phase)[None, None], shape) for phase in range(num_phases)
+    ]
+    return torch.cat(phases, 1)[0]
+
+
 def upsample_region(low_fractions, start, shape, scale):
-    if (
-        type(scale) is not int
-        or scale < 1
-        or any(s % scale or n < 1 or n % scale for s, n in zip(start, shape))
-    ):
-        raise ValueError("coarse regions must align with the integer LR/HR lattice.")
+    """The HR region of `shape` voxels from `start` on, interpolated from the LR
+    fractions; its faces must lie on LR cell faces."""
+    if any(s % scale or n % scale for s, n in zip(start, shape)):
+        raise ValueError("coarse regions must align with the LR cells.")
     low_slices, padding = [], []
     for s, n, low_size in zip(start, shape, low_fractions.shape[-3:]):
         # One more LR cell on each side gives the interpolation its neighbours.
         first, last = s // scale - 1, (s + n) // scale + 1
         low_slices.append(slice(max(0, first), min(low_size, last)))
         padding.append((max(0, -first), max(0, last - low_size)))
-    region = low_fractions[(Ellipsis, *low_slices)]
+    region = low_fractions[..., *low_slices]
     # F.pad takes the last axis first.
     last_axis_first = tuple(v for pair in reversed(padding) for v in pair)
     region = F.pad(region, last_axis_first, mode="replicate")
     high = F.interpolate(
         region, scale_factor=scale, mode="trilinear", align_corners=False
     )
-    return high[(Ellipsis, *(slice(scale, scale + n) for n in shape))]
+    return high[..., *(slice(scale, scale + n) for n in shape)]
 
 
 def _shrink(fractions, shape):

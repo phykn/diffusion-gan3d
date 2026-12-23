@@ -8,21 +8,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
-    add_depth_arguments,
-    add_device_argument,
-    add_out_argument,
-    add_run_argument,
-    add_seed_argument,
+    add_run_arguments,
     depth_options,
-    find_export,
-    non_negative_int,
-    positive_float,
-    positive_int,
-    prepare_output,
+    load_api,
     write_json,
 )
-from src.api import SuperResolutionAPI
 from src.axes import AXES, AXIS_NAMES, PORE_PHASE
+from src.cli import non_negative_int, positive_float, positive_int
 from src.console import emit, metric, path_field, section, status
 from src.stats.labels import phase_fractions, tooth_rate
 from src.stats.volume import tortuosity
@@ -34,7 +26,6 @@ def main(argv=None):
         description="Compare generated HR volumes with real 3D volumes: phase "
         "fractions, one-voxel teeth and tortuosity along z, y and x."
     )
-    add_run_argument(parser, "sr")
     parser.add_argument(
         "--real",
         type=Path,
@@ -68,19 +59,13 @@ def main(argv=None):
         default=5.0,
         help="Largest acceptable tortuosity error in percent (default: 5).",
     )
-    add_depth_arguments(parser)
-    add_seed_argument(parser)
-    add_out_argument(parser)
-    add_device_argument(parser)
+    add_run_arguments(parser, "sr")
     check_truth(parser.parse_args(argv))
 
 
 def check_truth(args):
     section("Real 3D check")
-    out = prepare_output(args, __file__)
-    weight = find_export(args.run, "sr")
-    path_field("SR weights", weight)
-    api = SuperResolutionAPI(weight, args.device)
+    api = load_api(args, __file__, "sr")
     if args.phase >= api.num_phases:
         raise SystemExit(f"--phase must be below {api.num_phases}.")
     depth = depth_options(args)
@@ -91,22 +76,20 @@ def check_truth(args):
     real = [
         describe(block, args.phase, api.num_phases)
         for path in args.real
-        for block in real_blocks(path, shape, depth["depth_origin"])
+        for block in cut_blocks(path, shape, depth["depth_origin"])
     ]
-
     generated = []
     for index in range(args.samples):
         status(f"Generated volume {index + 1}/{args.samples}")
         seed = args.seed + index
         low = api.lr.generate_probs(blocks=args.blocks, seed=seed, **depth)
         volume = api.refine(low, seed=seed, **depth)
-        save_volume(volume, out / f"hr_{index:03d}.tiff")
+        save_volume(volume, args.out / f"hr_{index:03d}.tiff")
         generated.append(describe(volume.numpy(), args.phase, api.num_phases))
-
     report = {
-        "sr_weights": str(weight),
+        "sr_weights": str(args.weight),
         "real": [str(path.resolve()) for path in args.real],
-        "shape": list(shape),
+        "shape": shape,
         "phase": args.phase,
         "seed": args.seed,
         "tolerance_percent": args.tolerance,
@@ -117,19 +100,18 @@ def check_truth(args):
             for axis, name in enumerate(AXIS_NAMES)
         },
     }
-    path_field("Report", write_json(out / "report.json", report))
-    show(report)
+    path_field("Report", write_json(args.out / "report.json", report))
+    print_report(report)
 
 
-def real_blocks(path, shape, origin):
+def cut_blocks(path, shape, origin):
     """Blocks of shape from a real volume, side by side in y and x, at the
     depth of the generated volumes."""
-    volume = np.asarray(load_volume(path))
-    top = round(origin)
+    volume = load_volume(path).numpy()
     depth, height, width = shape
-    if top < 0 or any(
-        size < needed for size, needed in zip(volume.shape, (top + depth, *shape[1:]))
-    ):
+    top = round(origin)
+    needed = (top + depth, height, width)
+    if top < 0 or any(np.less(volume.shape, needed)):
         raise SystemExit(
             f"{path} {volume.shape} does not hold a {shape} block at depth {top}."
         )
@@ -143,7 +125,7 @@ def real_blocks(path, shape, origin):
 def describe(volume, phase, num_phases):
     # One axis the solver cannot settle must not lose the other results.
     taus, unsolved = [], []
-    for axis, name in zip(AXES, AXIS_NAMES):
+    for axis, name in enumerate(AXIS_NAMES):
         try:
             tau = tortuosity(volume, phase, axis, device="cpu")
         except RuntimeError as error:
@@ -163,58 +145,66 @@ def describe(volume, phase, num_phases):
 def compare_axis(generated, real, axis, tolerance):
     """Mean tortuosity of both sides and their gap in percent of the real mean,
     with the standard error of that gap."""
-    sides = {}
-    for name, volumes in (("generated", generated), ("real", real)):
-        taus = [volume["tortuosity"][axis] for volume in volumes]
-        found = np.array([tau for tau in taus if tau is not None])
-        sides[name] = {
-            "mean": float(found.mean()) if len(found) else None,
-            "sem": float(found.std(ddof=1) / len(found) ** 0.5)
-            if len(found) > 1
-            else None,
-            "no_result": len(taus) - len(found),
-        }
-    result = {**sides, "error_percent": None, "error_sem": None, "passed": False}
-    fake, truth = sides["generated"], sides["real"]
-    if fake["mean"] is None or truth["mean"] is None:
-        return result
-    result["error_percent"] = 100 * (fake["mean"] / truth["mean"] - 1)
-    if fake["sem"] is not None and truth["sem"] is not None:
-        result["error_sem"] = 100 * math.hypot(fake["sem"], truth["sem"])
-        result["error_sem"] /= truth["mean"]
-    result["passed"] = abs(result["error_percent"]) <= tolerance and not (
-        fake["no_result"] or truth["no_result"]
-    )
-    return result
+    fake = summarize([volume["tortuosity"][axis] for volume in generated])
+    truth = summarize([volume["tortuosity"][axis] for volume in real])
+    error = error_sem = None
+    passed = False
+    if fake["mean"] is not None and truth["mean"] is not None:
+        error = 100 * (fake["mean"] / truth["mean"] - 1)
+        if fake["sem"] is not None and truth["sem"] is not None:
+            error_sem = 100 * math.hypot(fake["sem"], truth["sem"]) / truth["mean"]
+        missing = fake["no_result"] + truth["no_result"]
+        passed = abs(error) <= tolerance and not missing
+    return {
+        "generated": fake,
+        "real": truth,
+        "error_percent": error,
+        "error_sem": error_sem,
+        "passed": passed,
+    }
 
 
-def show(report):
-    def mean(side, key):
-        return np.mean([volume[key] for volume in report[side]], axis=0)
+def summarize(taus):
+    found = np.array([tau for tau in taus if tau is not None])
+    count = len(found)
+    return {
+        "mean": float(found.mean()) if count else None,
+        "sem": float(found.std(ddof=1) / count**0.5) if count > 1 else None,
+        "no_result": len(taus) - count,
+    }
+
+
+def print_report(report):
+    def compare_means(key, names, title):
+        fake, real = (
+            np.mean([volume[key] for volume in report[side]], axis=0)
+            for side in ("generated_volumes", "real_blocks")
+        )
+        for name, *means in zip(names, fake, real, strict=True):
+            metric(title.format(name), "{:.3f} vs {:.3f}".format(*means))
 
     section("Generated vs real")
-    for phase, (fake, real) in enumerate(
-        zip(mean("generated_volumes", "fractions"), mean("real_blocks", "fractions"))
-    ):
-        metric(f"Phase {phase} fraction", f"{fake:.3f} vs {real:.3f}")
-    for name, fake, real in zip(
-        AXIS_NAMES, mean("generated_volumes", "teeth"), mean("real_blocks", "teeth")
-    ):
-        metric(f"Teeth {name}", f"{fake:.3f} vs {real:.3f}")
-    for name, axis in report["tortuosity"].items():
-        missing = axis["generated"]["no_result"], axis["real"]["no_result"]
-        if axis["error_percent"] is None:
-            metric(f"Tortuosity {name}", "no result")
-            continue
-        sem = "" if axis["error_sem"] is None else f" ±{axis['error_sem']:.1f}"
-        note = f", no result for {missing[0]} vs {missing[1]}" if any(missing) else ""
-        metric(
-            f"Tortuosity {name}",
-            f"{axis['generated']['mean']:.3f} vs {axis['real']['mean']:.3f} "
-            f"({axis['error_percent']:+.1f}%{sem}{note}) "
-            f"{'ok' if axis['passed'] else 'off'}",
-        )
+    phases = range(len(report["real_blocks"][0]["fractions"]))
+    compare_means("fractions", phases, "Phase {} fraction")
+    compare_means("teeth", AXIS_NAMES, "Teeth {}")
+    for name, result in report["tortuosity"].items():
+        metric(f"Tortuosity {name}", format_tortuosity(result))
     emit()
+
+
+def format_tortuosity(result):
+    if result["error_percent"] is None:
+        return "no result"
+    fake, real = result["generated"], result["real"]
+    sem = "" if result["error_sem"] is None else f" ±{result['error_sem']:.1f}"
+    note = ""
+    if fake["no_result"] or real["no_result"]:
+        note = f", no result for {fake['no_result']} vs {real['no_result']}"
+    return (
+        f"{fake['mean']:.3f} vs {real['mean']:.3f} "
+        f"({result['error_percent']:+.1f}%{sem}{note}) "
+        f"{'ok' if result['passed'] else 'off'}"
+    )
 
 
 if __name__ == "__main__":

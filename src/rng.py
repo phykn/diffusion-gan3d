@@ -10,10 +10,6 @@ STREAMS = ("data", "train", "pairs", "augment", "bank")
 NOISE = "noise"
 
 
-def make_generator(seed):
-    return torch.Generator(device="cpu").manual_seed(int(seed))
-
-
 class RunRandom:
     def __init__(self, seed, device="cpu"):
         names = (*STREAMS, NOISE)
@@ -51,9 +47,12 @@ class RunRandom:
                 )
 
 
-def randn(shape, generator, device=None, dtype=torch.float32):
-    values = torch.randn(tuple(shape), generator=generator, dtype=torch.float32)
-    return values.to(device=device, dtype=dtype)
+def make_generator(seed):
+    return torch.Generator(device="cpu").manual_seed(int(seed))
+
+
+def randn(shape, generator, device=None):
+    return torch.randn(tuple(shape), generator=generator).to(device)
 
 
 def rand(shape, generator, device=None):

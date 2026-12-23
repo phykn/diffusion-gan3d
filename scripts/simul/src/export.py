@@ -23,6 +23,7 @@ class Export:
 
 
 def generate(cfg):
+    """Write the volumes, their slices and simulation.yaml of a config."""
     output = cfg["output"]
     kind, geometry, pack_volume, phases = prepare_geometry(cfg["geometry"])
     count = output["count"]
@@ -31,16 +32,8 @@ def generate(cfg):
         raise ValueError("output count must be a positive integer.")
     if seed is not None and (type(seed) is not int or seed < 0):
         raise ValueError("output seed must be a non-negative integer or null.")
-
     root = resolve_path(output["data_dir"])
-    volume_dir = root / "volumes"
-    slice_dirs = {axis: root / "slices" / str(axis) for axis in AXES}
-    directories = (volume_dir, *slice_dirs.values())
-    for folder in directories:
-        if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
-            raise FileExistsError(f"output directory is not empty: {folder}")
-    for folder in directories:
-        folder.mkdir(parents=True, exist_ok=True)
+    volume_dir, slice_dirs = make_folders(root)
 
     rng = np.random.default_rng(seed)
     targets = {
@@ -81,6 +74,7 @@ def generate(cfg):
 
 
 def prepare_geometry(values):
+    """(kind, full geometry, packing function, {fraction key: label})."""
     values = dict(values)
     kind = values.pop("kind", "particles")
     if kind == "particles":
@@ -97,6 +91,19 @@ def prepare_geometry(values):
             {"graphite_vf": GRAPHITE, "silicon_vf": SILICON},
         )
     raise ValueError("geometry kind must be one of ['anode', 'particles'].")
+
+
+def make_folders(root):
+    """volumes/ and slices/<axis>/ in root, which must hold no files yet."""
+    volume_dir = root / "volumes"
+    slice_dirs = {axis: root / "slices" / str(axis) for axis in AXES}
+    folders = (volume_dir, *slice_dirs.values())
+    for folder in folders:
+        if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+            raise FileExistsError(f"output directory is not empty: {folder}")
+    for folder in folders:
+        folder.mkdir(parents=True, exist_ok=True)
+    return volume_dir, slice_dirs
 
 
 def write_slices(volume, axis, folder, stem):

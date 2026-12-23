@@ -5,7 +5,8 @@ import torch
 import yaml
 
 from src.config.sample import build_stage_configs, load_sample
-from src.export import build_denoiser, export_payload, write_export
+from src.export import build_denoiser, export_payload
+from src.storage import torch_save
 
 ROOT = Path(__file__).parents[1]
 TINY = Path(__file__).parent / "fixtures" / "tiny"
@@ -36,8 +37,8 @@ def random_export(tmp_path_factory):
         if lr is not None:
             inner = export_payload(lr, 0, build_denoiser(lr).state_dict())
         path = tmp_path_factory.mktemp("exports") / f"{name}.pt"
-        payload = export_payload(config, 0, model.state_dict(), lr=inner)
-        return write_export(path, payload)
+        torch_save(export_payload(config, 0, model.state_dict(), lr=inner), path)
+        return path
 
     return make
 

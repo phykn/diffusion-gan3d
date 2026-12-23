@@ -1,4 +1,5 @@
 import math
+from bisect import bisect_right
 from pathlib import Path
 from threading import Lock
 
@@ -7,26 +8,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
-from app.backend.src.config import load_server_config
-from app.backend.src.pipeline import HighResolutionPipeline
 from app.backend.src.response import TORTUOSITY_MAX_VOXELS, volume_response
 from app.backend.src.schema import GenerateRequest, PrepareRequest
 from src.axes import PORE_PHASE
+from src.device import is_out_of_memory
 
 FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
 
-def create_app(
-    weights=None, device=None, inference=None, *, lr_weights=None, config=None
-):
-    if inference is None:
-        if weights is None:
-            raise ValueError("weights are required when inference is not provided.")
-        inference = HighResolutionPipeline(weights, lr_weights, device)
-    elif weights is not None or lr_weights is not None:
-        raise ValueError("weights and inference cannot be provided together.")
-    config = load_server_config() if config is None else config
-
+def create_app(inference, config):
+    """The HTTP API of a HighResolutionPipeline within the limits of a
+    ServerConfig, and the built frontend when there is one."""
     app = FastAPI(title="Diffusion-GAN 3D inference")
     generate_lock = Lock()
     app.state.generate_lock = generate_lock
@@ -62,10 +54,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (MemoryError, RuntimeError) as exc:
-            # MPS reports allocator exhaustion as a plain RuntimeError.
-            if not isinstance(
-                exc, (MemoryError, torch.OutOfMemoryError)
-            ) and "out of memory" not in str(exc):
+            if not is_out_of_memory(exc):
                 raise
             raise HTTPException(
                 status_code=413, detail=f"generation exceeds available memory: {exc}"
@@ -79,16 +68,6 @@ def create_app(
 
 
 def describe_model(inference, config):
-    limit = 1
-    low, high = 2, config.max_blocks
-    while low <= high:
-        count = (low + high) // 2
-        shape = inference.estimate_memory(blocks=(1, 1, count)).shape
-        if max(shape) <= config.max_size:
-            limit = count
-            low = count + 1
-        else:
-            high = count - 1
     lr = inference.lr
     return {
         "device": str(inference.device),
@@ -101,9 +80,19 @@ def describe_model(inference, config):
         "num_phases": inference.num_phases,
         "depth_extent": inference.depth_extent,
         "pore_phase": PORE_PHASE,
-        "max_axis_blocks": limit,
+        "max_axis_blocks": max_axis_blocks(inference, config),
         "tortuosity_max_voxels": TORTUOSITY_MAX_VOXELS,
     }
+
+
+def max_axis_blocks(inference, config):
+    """The most blocks along one axis that keep it within max_size."""
+
+    def axis_size(count):
+        return max(inference.estimate_memory(blocks=(1, 1, count)).shape)
+
+    counts = range(2, config.max_blocks + 1)
+    return 1 + bisect_right(counts, config.max_size, key=axis_size)
 
 
 def generate_volume(inference, request, config):
@@ -120,7 +109,8 @@ def generate_volume(inference, request, config):
         )
     if estimate.tile_count > config.max_tiles:
         raise ValueError(
-            f"{estimate.tile_count} LR tiles exceed the server limit of {config.max_tiles}"
+            f"{estimate.tile_count} LR tiles exceed the server limit of "
+            f"{config.max_tiles}"
         )
     inference.check_memory(estimate)
     return inference.generate(

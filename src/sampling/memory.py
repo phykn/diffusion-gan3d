@@ -19,6 +19,7 @@ HOST_RUNTIME_BYTES = 512 * 1024**2
 BUFFER_VALUES_PER_PHASE, BUFFER_VALUES = 12, 4
 FLUSH_VALUES_PER_PHASE, FLUSH_VALUES = 6, 4
 ACTIVATION_VALUES_PER_CHANNEL = 12
+# The DPS guide keeps the activations for its gradient.
 GUIDE_VALUES_PER_CHANNEL = 28
 
 
@@ -39,34 +40,38 @@ class MemoryEstimate:
         return self.host_bytes + (self.stored_bytes if storage != "cuda" else 0)
 
 
-def estimate_memory(
-    plan,
-    num_phases,
-    channels,
-    device,
-    *,
-    probabilities=False,
-    guided=False,
-    volume_input=False,
-    extra_host_bytes=0,
-):
+def estimate_memory(config, plan, device, *, probabilities=False, guided=False):
+    """Peak memory of generating plan with a stage's model; guided counts the
+    gradient of the DPS guide."""
+    num_phases = config.data.num_phases
+    channels = config.model.generator.channels[0]
     region_voxels = math.prod(plan.region_shape)
     tile_voxels = math.prod(plan.tile_shape)
     output_voxels = math.prod(plan.output_shape)
 
-    state = FLOAT_BYTES * num_phases * region_voxels
     slab_voxels = plan.tile_shape[0] * math.prod(plan.region_shape[1:])
     slab_values = (2 if guided else 1) * num_phases + 1
-    slab = FLOAT_BYTES * slab_values * slab_voxels
-    flush = FLOAT_BYTES * (FLUSH_VALUES_PER_PHASE * num_phases + FLUSH_VALUES)
-    stored = state + slab + flush * tile_voxels
-
-    buffers = FLOAT_BYTES * (BUFFER_VALUES_PER_PHASE * num_phases + BUFFER_VALUES)
-    working = buffers * tile_voxels + _estimate_activations(
-        channels, num_phases, tile_voxels, volume_input, guided
+    flush_values = FLUSH_VALUES_PER_PHASE * num_phases + FLUSH_VALUES
+    stored = FLOAT_BYTES * (
+        num_phases * region_voxels
+        + slab_values * slab_voxels
+        + flush_values * tile_voxels
     )
-    output_bytes = FLOAT_BYTES * num_phases if probabilities else 1
-    host = output_bytes * output_voxels + extra_host_bytes
+
+    activations = ACTIVATION_VALUES_PER_CHANNEL * FLOAT_BYTES * channels * tile_voxels
+    working = max(MIN_ACTIVATION_BYTES, activations)
+    working_values = BUFFER_VALUES_PER_PHASE * num_phases + BUFFER_VALUES
+    if guided:
+        working_values += GUIDE_VALUES_PER_CHANNEL * channels
+    host = (FLOAT_BYTES * num_phases if probabilities else 1) * output_voxels
+    if config.stage == "sr":
+        # The coarse input is one more volume on the device; the LR fractions and
+        # their padded copy stay in RAM.
+        working_values += num_phases + channels
+        cells = config.data.scale**3
+        host += FLOAT_BYTES * num_phases * (output_voxels + region_voxels) // cells
+    working += FLOAT_BYTES * working_values * tile_voxels
+
     if device.type == "cpu":
         device_bytes, host_bytes = 0, host + working
     else:
@@ -79,6 +84,8 @@ def estimate_memory(
 
 
 def check_memory(estimate, device, storage):
+    """Where to keep the state ("cpu" or "cuda") for a requested storage; raises
+    MemoryError when the generation does not fit."""
     if storage not in STORAGES:
         raise ValueError(f"storage must be one of {', '.join(STORAGES)}.")
     is_cuda = device.type == "cuda"
@@ -116,20 +123,6 @@ def get_cuda_budget(device):
         0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     )
     return int((free + reusable) * USABLE_FRACTION)
-
-
-def _estimate_activations(channels, num_phases, voxels, volume_input, guided):
-    activations = max(
-        MIN_ACTIVATION_BYTES,
-        ACTIVATION_VALUES_PER_CHANNEL * FLOAT_BYTES * channels * voxels,
-    )
-    if volume_input:
-        # The SR coarse input.
-        activations += FLOAT_BYTES * (num_phases + channels) * voxels
-    if guided:
-        # The DPS guide keeps the activations for its gradient.
-        activations += GUIDE_VALUES_PER_CHANNEL * FLOAT_BYTES * channels * voxels
-    return activations
 
 
 def _check_fits(required, available, name, estimate):

@@ -1,9 +1,12 @@
+"""Training a sample's two stages, NAME-lr then NAME-sr, or continuing one."""
+
 import sys
 from datetime import datetime
 
 from src.config.build import change_setting
 from src.config.io import PROJECT_ROOT, dump_yaml, resolve_path, shorten_path
 from src.config.sample import build_stage_configs, load_sample
+from src.config.schema import STAGES
 from src.console import field, path_field, section, success
 from src.data.images import load_images
 from src.device import check_device
@@ -16,7 +19,7 @@ from src.train.checkpoint import (
 )
 from src.train.loop import DONE, TrainingRun
 from src.train.lr import LRTrainer
-from src.train.sr import Bank, SRTrainer
+from src.train.sr import SRTrainer
 
 
 def run(args):
@@ -30,65 +33,68 @@ def run(args):
     device = check_device(args.device)
     # Both stages are checked before LR starts, so a bad SR setting leaves no run.
     check_lr_source(configs["lr"], configs["sr"])
-    name = (
-        args.run_dir
-        if args.run_dir is not None
-        else new_run_name(configs["lr"].nickname)
+    name = args.run_dir
+    if name is None:
+        name = new_run_name(configs["lr"].nickname)
+    dirs = stage_dirs(name)
+    for stage, run_dir in dirs.items():
+        if is_done(run_dir):
+            section(f"{stage.upper()} training")
+            path_field("Reuse finished", run_dir)
+        else:
+            train_stage(configs[stage], device, run_dir, lr_dir=dirs["lr"])
+    success(f"Training finished: {dirs['lr']}, {dirs['sr']}")
+
+
+def resume(args):
+    stage, run_dir = resume_stage(
+        args.resume,
+        check_device(args.device),
+        args.run_dir,
+        steps=args.steps,
+        path_map=args.path_map,
     )
-    lr_dir, sr_dir = stage_dirs(name)
-    if is_done(lr_dir):
-        section("LR training")
-        path_field("Reuse finished", lr_dir)
-    else:
-        train_stage(configs["lr"], device, lr_dir)
-    if is_done(sr_dir):
-        section("SR training")
-        path_field("Reuse finished", sr_dir)
-    else:
-        train_stage(configs["sr"], device, sr_dir, lr_dir=lr_dir)
-    success(f"Training finished: {lr_dir}, {sr_dir}")
+    success(f"{stage.upper()} training finished: {run_dir}")
+    if stage == "lr":
+        path_field("Next", f"python train.py <sample> --run-dir {args.run_dir}  (SR)")
 
 
 def stage_configs(args):
+    """The configs of the sample with the command line's settings."""
     configs = build_stage_configs(load_sample(args.sample or "real"))
-    if args.steps is not None:
-        configs["lr"] = change_setting(configs["lr"], "train.total_steps", args.steps)
-    if args.sr_steps is not None:
-        configs["sr"] = change_setting(
-            configs["sr"], "train.total_steps", args.sr_steps
-        )
-    if args.bank_size is not None:
-        configs["sr"] = change_setting(configs["sr"], "lr_bank.size", args.bank_size)
+    for stage, path, value in (
+        ("lr", "train.total_steps", args.steps),
+        ("sr", "train.total_steps", args.sr_steps),
+        ("sr", "lr_bank.size", args.bank_size),
+    ):
+        if value is not None:
+            configs[stage] = change_setting(configs[stage], path, value)
     return configs
 
 
-def show(configs, run_name):
-    sr = configs["sr"]
-    if run_name is not None:
-        lr_run = str(stage_dir(run_name, "lr"))
-        source = sr.source.model_copy(update={"lr_run": lr_run})
-        sr = sr.model_copy(update={"source": source})
-    for stage, config in (("lr", configs["lr"]), ("sr", sr)):
+def show(configs, name):
+    if name is not None:
+        lr_run = str(stage_dir(name, "lr"))
+        configs["sr"] = change_setting(configs["sr"], "source.lr_run", lr_run)
+    for stage, config in configs.items():
         print(f"# {stage}\n{dump_yaml(config)}")
 
 
 def new_run_name(nickname):
     """run/<YYYYMMDD-HHMM>-<nickname>, with _NN when that name is taken."""
-    root = PROJECT_ROOT / "run"
     stamp = datetime.now().astimezone().strftime("%Y%m%d-%H%M")
-    base = f"{stamp}-{nickname}" if nickname else stamp
-    sequence = 1
-    while True:
-        name = root / (base if sequence == 1 else f"{base}_{sequence:02d}")
-        if not any(stage_dir(name, stage).exists() for stage in ("lr", "sr")):
-            return name
+    base = PROJECT_ROOT / "run" / (f"{stamp}-{nickname}" if nickname else stamp)
+    name, sequence = base, 1
+    while any(stage_dir(name, stage).exists() for stage in STAGES):
         sequence += 1
+        name = base.with_name(f"{base.name}_{sequence:02d}")
+    return name
 
 
 def stage_dirs(name):
-    """NAME-lr and NAME-sr; an unfinished one stops with how to continue it."""
-    dirs = stage_dir(name, "lr"), stage_dir(name, "sr")
-    for path in dirs:
+    """{stage: folder} of a run; an unfinished one stops with how to continue."""
+    dirs = {stage: stage_dir(name, stage) for stage in STAGES}
+    for path in dirs.values():
         if path.exists() and not is_done(path):
             try:
                 resolve_checkpoint(path)
@@ -112,43 +118,21 @@ def is_done(run_dir):
 
 def train_stage(config, device, run_dir, lr_dir=None):
     """Train one new stage into run_dir; SR trains from the LR run lr_dir."""
-    if run_dir.exists():
-        raise FileExistsError(f"run directory already exists: {run_dir}")
     lr = None
     if config.stage == "sr":
-        config, lr = sr_config(config, lr_dir)
-    trainer = build_trainer(config, device, lr=lr)
-    training = TrainingRun(trainer, run_dir)
+        lr = read_export(lr_dir, "lr")
+        check_lr_source(export_config(lr), config)
+        config = change_setting(config, "source.lr_run", shorten_path(lr_dir))
+        config = change_setting(config, "source.lr_step", lr["step"])
+    training = TrainingRun(build_trainer(config, device, lr), run_dir)
     describe(config, run_dir)
     return training.train()
-
-
-def sr_config(config, lr_dir):
-    """The SR config pointing at the finished LR run, and that run's export."""
-    lr = read_export(lr_dir, "lr")
-    check_lr_source(export_config(lr), config)
-    config = change_setting(config, "source.lr_run", shorten_path(lr_dir))
-    return change_setting(config, "source.lr_step", lr["step"]), lr
-
-
-def resume(args):
-    stage, run_dir = resume_stage(
-        args.resume,
-        check_device(args.device),
-        args.run_dir,
-        steps=args.steps,
-        path_map=args.path_map,
-    )
-    success(f"{stage.upper()} training finished: {run_dir}")
-    if stage == "lr":
-        path_field("Next", f"python train.py <sample> --run-dir {args.run_dir}  (SR)")
 
 
 def resume_stage(resume, device, name, steps=None, path_map=None):
     """Continue one stage from a checkpoint into the new NAME-<stage>."""
     payload = relocate(load_checkpoint(resolve_checkpoint(resume)), path_map)
-    lr_dir, sr_dir = stage_dirs(name)
-    run_dir = lr_dir if payload["stage"] == "lr" else sr_dir
+    run_dir = stage_dirs(name)[payload["stage"]]
     if run_dir.exists():
         raise FileExistsError(f"run directory already exists: {run_dir}")
     config = saved_config(payload)
@@ -156,23 +140,22 @@ def resume_stage(resume, device, name, steps=None, path_map=None):
         config = change_setting(config, "train.total_steps", steps)
     if config.train.total_steps <= payload["step"]:
         raise ValueError(f"--steps must exceed the {payload['step']} completed steps.")
-    trainer = build_trainer(config, device, payload=payload)
+    saved = {}
+    if config.stage == "sr":
+        saved = {"lr": payload["lr"], "bank_state": payload["bank"]}
+    trainer = build_trainer(config, device, **saved)
     training = TrainingRun(trainer, run_dir, payload)
     describe(config, run_dir)
     path_field("Resume", resume)
     return config.stage, training.train()
 
 
-def build_trainer(config, device, lr=None, payload=None):
-    """The stage's trainer; SR takes its LR export, or both from a checkpoint."""
+def build_trainer(config, device, lr=None, bank_state=None):
+    """The stage's trainer. SR takes its LR export, and on a resume its bank."""
     planes = training_images(config)
     if config.stage == "lr":
         return LRTrainer(config, device, planes)
-    if payload is not None:
-        return SRTrainer(
-            config, device, planes, payload["lr"], Bank.from_state(payload["bank"])
-        )
-    return SRTrainer(config, device, planes, lr)
+    return SRTrainer(config, device, planes, lr, bank_state)
 
 
 def training_images(config):

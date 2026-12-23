@@ -32,7 +32,7 @@ python scripts/check/06_truth.py --run my-run --real fib-sem.tiff
   with `--anchor PNG`, the center crop of a real label image on the `--side start|end`
   boundary plane of `--plane xy|xz|yz`. A real `xz`/`yz` anchor puts the volume at the
   depth of its crop. Both compare the anchored sample with the same noise unanchored.
-- `--guidance` (`02–04`) is the DPS strength toward anchors and target fractions, 0 = off;
+- `--guidance` (`02–03`) is the DPS strength toward anchors and target fractions, 0 = off;
   it and the overlap of `02` default to
   [config/generation.yaml](../config/generation.yaml). `02` keeps its default overlap
   below half a patch. SR tiles at its training size with a

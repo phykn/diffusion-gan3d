@@ -2,15 +2,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from src.device import default_device
+from src.cli import add_device_argument, positive_int
 from src.train.run import run
-
-
-def positive_int(value):
-    number = int(value)
-    if number < 1:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
 
 
 def parse_args(argv=None):
@@ -55,12 +48,7 @@ def parse_args(argv=None):
         metavar=("OLD", "NEW"),
         help="Replace the saved path prefix OLD with NEW on resume (repeatable).",
     )
-    parser.add_argument(
-        "--device",
-        choices=("cuda", "mps", "cpu"),
-        default=default_device(),
-        help="Compute device; CUDA, then Apple MPS, then CPU when available.",
-    )
+    add_device_argument(parser)
     args = parser.parse_args(argv)
     if args.resume is not None:
         if args.sample or args.show:

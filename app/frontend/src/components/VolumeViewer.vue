@@ -69,8 +69,7 @@ function render() {
 }
 
 function syncPhases() {
-  const count = Math.max(1, Math.floor(Number(props.numPhases) || 2))
-  phases.value = Array.from({ length: count }, (_, i) => phases.value[i] ?? {
+  phases.value = Array.from({ length: props.numPhases }, (_, i) => phases.value[i] ?? {
     color: palette[i % palette.length], visible: true,
   })
   if (scene) paintPhases()

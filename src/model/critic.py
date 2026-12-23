@@ -29,8 +29,8 @@ class CriticBlock(nn.Module):
 
 
 class PairCritic2D(nn.Module):
-    """Scores a pair of noisy sections (x_t, x_t+1) of one plane at step t, at
-    the full size and at halved sizes down to pyramid_min_size.
+    """Scores a pair of noisy sections (x_t, x_t+1) of one plane, at the full
+    size and at halved sizes down to pyramid_min_size.
 
     Side planes are conditioned on the depth of their rows by projection
     (Miyato & Koyama 2018): the features see only the image, and depth enters
@@ -67,20 +67,14 @@ class PairCritic2D(nn.Module):
         self.time_embedding = SinusoidalEmbedding(embedding_channels)
         self.time_mlp = build_embedding_mlp(embedding_channels, embedding_channels)
 
-    def forward(self, x_previous, x_current, time, depth=None):
-        """depth [B, depth_channels, rows]: the encoding of each section row."""
-        if self.depth_channels:
-            if depth is None or depth.shape[1:] != (
-                self.depth_channels,
-                x_current.shape[-2],
-            ):
-                raise ValueError("side critics need the depth of every row.")
-            depth = depth.to(x_current)
+    def forward(self, x_previous, x_current, depth, transition):
+        """Scores [B] at every size, full size first. depth: the encoding
+        [B, depth_channels, rows] of each section row, None for xy."""
+        row_shape = (self.depth_channels, x_current.shape[-2])
+        if self.depth_channels and (depth is None or depth.shape[1:] != row_shape):
+            raise ValueError("side critics need the depth of every row.")
         pair = torch.cat((x_previous, x_current), dim=1)
-        embedding = self.time_mlp(
-            self.time_embedding(time.to(device=pair.device)).to(dtype=pair.dtype)
-        )
-        # One score per section size, full size first.
+        embedding = self.time_mlp(self.time_embedding(transition, len(pair)))
         return tuple(
             self._score_one_size(resized, embedding, depth)
             for resized in self._build_pyramid(pair)

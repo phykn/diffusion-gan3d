@@ -17,7 +17,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from src.api import LowResolutionAPI, PlaneAnchor, SuperResolutionAPI  # noqa: E402
+from src.api import LowResolutionAPI, PlaneAnchor, SuperResolutionAPI
+from src.sampling.sampler import TileSampler
 
 
 def rss():
@@ -71,15 +72,13 @@ def main():
     start_host = rss()
     peak = [start_device]
 
-    from src.sampling import sampler as module
+    take_step = TileSampler.step
 
-    original = module.TileSampler.sample
+    def measured_step(self, transition):
+        take_step(self, transition)
+        peak.append(allocated(api.device))
 
-    def sample(self, plan, **kwargs):
-        kwargs["step_hook"] = lambda _: peak.append(allocated(api.device))
-        return original(self, plan, **kwargs)
-
-    module.TileSampler.sample = sample
+    TileSampler.step = measured_step
     generate()
     peak.append(allocated(api.device))
     print(

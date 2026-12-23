@@ -281,15 +281,6 @@ def test_generate_reports_a_memory_error(client, service, monkeypatch):
     )
 
 
-def test_create_app_requires_one_inference_source(service):
-    with pytest.raises(ValueError, match="weights are required"):
-        create_app(config=CONFIG)
-    with pytest.raises(ValueError, match="cannot be provided together"):
-        create_app("generator.pt", inference=service, config=CONFIG)
-    with pytest.raises(ValueError, match="cannot be provided together"):
-        create_app(inference=service, lr_weights="generator.pt", config=CONFIG)
-
-
 @pytest.mark.parametrize(
     "exception",
     [

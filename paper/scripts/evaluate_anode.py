@@ -1,4 +1,3 @@
-import json
 import sys
 from pathlib import Path
 
@@ -6,28 +5,31 @@ import numpy as np
 import torch
 from scipy import ndimage as ndi
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from paper.scripts.common import (
-    TILT_KEYS,
     cache_dir,
     cached,
-    chord_mean,
     interface_density,
     mean_std,
-    normalized,
     parse_args,
+    tilt_summary,
     wall_minutes,
+    write_results,
 )
 from paper.scripts.evaluate_sr import lr_agreement, upsample_linear, upsample_nearest
 from src.api import SuperResolutionAPI
-from src.axes import AXIS_NAMES, PLANES
+from src.axes import AXES, AXIS_NAMES, PLANES, PORE_PHASE, SIDE_PLANES
 from src.config.io import resolve_path, shorten_path
 from src.data.phases import encode_phases
 from src.data.resize import downsample
-from src.export import read_export
-from src.stats.sections import compare_sections, label_sections, section_statistics
+from src.stats.sections import (
+    compare_sections,
+    label_sections,
+    pick_sections,
+    section_statistics,
+    structure_score,
+)
 from src.stats.volume import (
     component_slopes,
     spanning_fractions,
@@ -35,7 +37,6 @@ from src.stats.volume import (
     tortuosity,
 )
 from src.storage import load_volume
-from src.train.evaluation import pick_sections
 
 DESCRIPTION = (
     "Evaluate the simulated-anode runs for the paper against the real 3D volumes. "
@@ -47,12 +48,12 @@ DESCRIPTION = (
     "anode-results.json to --out and caches the volumes in its cache/; "
     "--reuse recomputes the metrics from them."
 )
+# LR volumes to generate, and how many of them SR refines.
 SAMPLES = 8
 HR_SAMPLES = 4
 SMOKE_SAMPLES = 2
-SMOKE_HR_SAMPLES = 2
 GRAPHITE = 1
-BANDS = 8
+DEPTH_BANDS = 8
 
 
 def main(argv=None):
@@ -61,73 +62,63 @@ def main(argv=None):
 
 def evaluate(args):
     run = args.run
-    samples, hr_samples = (
-        (SMOKE_SAMPLES, SMOKE_HR_SAMPLES) if args.smoke else (SAMPLES, HR_SAMPLES)
-    )
     api = SuperResolutionAPI(run, args.device)
-    lr_run = resolve_path(api.config.source.lr_run)
+    lr_run = api.config.source.lr_run
     data = api.lr.config.data
     phases = data.num_phases
-    scale = data.scale
-    export = read_export(run, "sr")
     cache = cache_dir(args.out, run, args.smoke)
-
     real = [load_volume(path).to(torch.uint8) for path in real_volume_paths(data)]
     if len(real) < 2:
         raise ValueError(
             f"need two or more real volumes to split, found {len(real)} beside "
             "the training slices."
         )
-    real_low = [lr_grid(volume, scale, phases) for volume in real]
-    probs, high = generate_volumes(
-        api, cache, args.reuse, real_low[0].shape, samples, hr_samples
-    )
-    low = [volume.argmax(0).to(torch.uint8) for volume in probs]
-
-    results = {
-        "run": shorten_path(run),
-        "lr_run": api.config.source.lr_run,
-        "step": int(export["step"]),
-        "lr_step": int(export["lr"]["step"]),
-        "training_minutes": wall_minutes(run / "tensorboard"),
-        "lr_training_minutes": wall_minutes(lr_run / "tensorboard"),
-        "real_volumes": len(real),
-        "source_pixels_per_lr_voxel": scale,
-        "lr": summary(low, real_low, phases),
-        "sr": summary(high, real, phases)
-        | {"lr_agreement": mean_std([lr_agreement(h, p) for h, p in zip(high, probs)])},
-        "baselines": {},
-    }
-    for name, upsample in (("nearest", upsample_nearest), ("linear", upsample_linear)):
-        volumes = [upsample(p, api.scale) for p in probs[:hr_samples]]
-        results["baselines"][name] = summary(
-            volumes, real, phases, full=name == "nearest"
-        )
-    output = args.out / "anode-results.json"
-    output.write_text(json.dumps(results, indent=2) + "\n")
-    print(f"Results: {output}")
-
-
-def generate_volumes(api, cache, reuse, shape, samples, hr_samples):
+    real_low = [to_lr_grid(volume, data.scale, phases) for volume in real]
     probs = cached(
         cache / "lr.pt",
-        reuse,
+        args.reuse,
         lambda: [
-            api.lr.generate_probs(shape=shape, seed=seed) for seed in range(samples)
+            api.lr.generate_probs(shape=real_low[0].shape, seed=seed)
+            for seed in range(SMOKE_SAMPLES if args.smoke else SAMPLES)
         ],
     )
-    print(f"LR: {len(probs)} volumes of {tuple(shape)}")
-    tile_size, overlap = api.default_tiling()
+    print(f"LR: {len(probs)} volumes of {tuple(real_low[0].shape)}")
     high = cached(
         cache / "hr.pt",
-        reuse,
+        args.reuse,
         lambda: [
-            api.refine(volume, seed=seed, tile_size=tile_size, overlap=overlap)
-            for seed, volume in enumerate(probs[:hr_samples])
+            api.refine(volume, seed=seed)
+            for seed, volume in enumerate(probs[:HR_SAMPLES])
         ],
     )
     print(f"SR: {len(high)} volumes of {tuple(high[0].shape)}")
-    return probs, high
+
+    low = [volume.argmax(0).to(torch.uint8) for volume in probs]
+    refined = probs[: len(high)]
+    nearest = [upsample_nearest(volume, api.scale) for volume in refined]
+    linear = [upsample_linear(volume, api.scale) for volume in refined]
+    results = {
+        "run": shorten_path(run),
+        "lr_run": lr_run,
+        "step": int(api.payload["step"]),
+        "lr_step": int(api.payload["lr"]["step"]),
+        "training_minutes": wall_minutes(run),
+        "lr_training_minutes": wall_minutes(resolve_path(lr_run)),
+        "real_volumes": len(real),
+        "source_pixels_per_lr_voxel": data.scale,
+        "lr": compare_volumes(low, real_low, phases),
+        "sr": compare_volumes(high, real, phases)
+        | {
+            "lr_agreement": mean_std(
+                [lr_agreement(*pair) for pair in zip(high, refined, strict=True)]
+            )
+        },
+        "baselines": {
+            "nearest": compare_volumes(nearest, real, phases),
+            "linear": compare_volumes(linear, real, phases, full=False),
+        },
+    }
+    write_results(args.out / "anode-results.json", results)
 
 
 def real_volume_paths(data):
@@ -139,72 +130,141 @@ def real_volume_paths(data):
     return paths
 
 
-def lr_grid(volume, scale, phases):
+def to_lr_grid(volume, scale, phases):
     """Real labels area-downsampled like training crops, ties broken at random."""
-    shape = tuple(n // scale for n in volume.shape)
-    probs = downsample(encode_phases(volume.long()[None], phases), shape)[0]
+    shape = tuple(size // scale for size in volume.shape)
+    probs = downsample(encode_phases(volume[None], phases), shape)[0]
     return label_sections(probs.movedim(0, 1)).argmax(1).to(torch.uint8)
 
 
-def summary(volumes, real, phases, full=True):
+def compare_volumes(volumes, real, phases, full=True):
+    """Every measure of the generated volumes next to the real ones'."""
+
+    def compare(measure):
+        return pair([measure(v) for v in volumes], [measure(v) for v in real])
+
+    def compare_axes(measure):
+        """compare, for a measure that gives one value per axis."""
+        generated, truth = ([measure(v) for v in items] for items in (volumes, real))
+        return {
+            name: pair([v[axis] for v in generated], [v[axis] for v in truth])
+            for axis, name in enumerate(AXIS_NAMES)
+        }
+
+    def per_phase(comparison, measure):
+        """comparison of a measure that takes the volume and the phase."""
+        return {
+            str(phase): comparison(lambda volume: measure(volume, phase))
+            for phase in range(phases)
+        }
+
     result = {
         "samples": len(volumes),
         "shape": list(volumes[0].shape),
-        "sections": section_summary(volumes, real, phases),
-        "interface_density": pair(
-            [interface_density(v, (0, 1, 2)) for v in volumes],
-            [interface_density(v, (0, 1, 2)) for v in real],
+        "sections": compare_planes(volumes, real, phases),
+        "interface_density": compare(lambda volume: interface_density(volume, AXES)),
+        "phase_fractions": per_phase(
+            compare, lambda volume, phase: (volume == phase).float().mean()
         ),
-        "phase_fractions": {
-            str(phase): pair(
-                [(v == phase).float().mean() for v in volumes],
-                [(v == phase).float().mean() for v in real],
-            )
-            for phase in range(phases)
-        },
-        "profile": profile_summary(volumes, real, phases),
+        "profile": compare_profiles(volumes, real, phases),
     }
     if not full:
         return result
-    result["percolation"] = {}
-    for phase in range(phases):
-        fake, true = (
-            [spanning_fractions((v == phase).numpy()) for v in items]
-            for items in (volumes, real)
+    return result | {
+        "percolation": per_phase(
+            compare_axes,
+            lambda volume, phase: spanning_fractions((volume == phase).numpy()),
+        ),
+        "tortuosity_phase0": compare_axes(
+            lambda volume: [
+                tortuosity(volume, PORE_PHASE, axis, device="cpu") for axis in AXES
+            ]
+        ),
+        "chord_mean": per_phase(
+            compare_axes,
+            lambda volume, phase: [mean_chord(volume, phase, axis) for axis in AXES],
+        ),
+        "largest_component": per_phase(compare, largest_component),
+        "tilt_phase1": {
+            "generated": describe_tilt(volumes),
+            "real": describe_tilt(real),
+        },
+    }
+
+
+def pair(generated, real):
+    real = [float(value) for value in real]
+    return {
+        "generated": mean_std(generated),
+        "real": mean_std(real),
+        "real_values": real,
+    }
+
+
+def compare_planes(volumes, real, phases):
+    """Section errors per plane against all real sections, on the scale of the
+    errors between the real volumes themselves."""
+    planes = {}
+    for axis, name in enumerate(PLANES):
+        reference, generated, first, others = (
+            section_statistics(pick_sections(items, axis, phases))
+            for items in (real, volumes, real[:1], real[1:])
         )
-        result["percolation"][str(phase)] = {
-            axis: pair([f[index] for f in fake], [t[index] for t in true])
-            for index, axis in enumerate(AXIS_NAMES)
+        errors = compare_sections(reference, generated)
+        split = compare_sections(first, others)
+        planes[name] = {
+            "errors": errors._asdict(),
+            "real_split": split._asdict(),
+            "structure": structure_score(errors, split),
         }
-    result["tortuosity_phase0"] = {
-        axis: pair(
-            [tortuosity(v, 0, index, device="cpu") for v in volumes],
-            [tortuosity(v, 0, index, device="cpu") for v in real],
+
+    def mean_score(names):
+        return float(np.mean([planes[name]["structure"] for name in names]))
+
+    return {
+        "planes": planes,
+        "structure": mean_score(PLANES),
+        "structure_xy": planes["xy"]["structure"],
+        "structure_side": mean_score(SIDE_PLANES),
+    }
+
+
+def compare_profiles(volumes, real, phases):
+    """Phase fractions per depth slice and in equal depth bands."""
+
+    def profiles(items):
+        """[volume, phase, z]"""
+        return np.stack(
+            [
+                [(v == phase).float().mean((1, 2)).numpy() for phase in range(phases)]
+                for v in items
+            ]
         )
-        for index, axis in enumerate(AXIS_NAMES)
+
+    def in_bands(values):
+        return values.reshape(*values.shape[:2], DEPTH_BANDS, -1).mean(-1)
+
+    fake, true = profiles(volumes), profiles(real)
+    bands = in_bands(fake)
+    return {
+        "generated": fake.mean(0).tolist(),
+        "generated_std": fake.std(0, ddof=1).tolist(),
+        "real": true.mean(0).tolist(),
+        "mean_abs_error": np.abs(fake.mean(0) - true.mean(0)).mean(1).tolist(),
+        "bands": {
+            "generated": bands.mean(0).tolist(),
+            "generated_std": bands.std(0, ddof=1).tolist(),
+            "real": in_bands(true).mean(0).tolist(),
+        },
     }
-    result["chord_mean"] = {
-        str(phase): {
-            axis: pair(
-                [chord_mean(v, phase, index) for v in volumes],
-                [chord_mean(v, phase, index) for v in real],
-            )
-            for index, axis in enumerate(AXIS_NAMES)
-        }
-        for phase in range(phases)
-    }
-    result["largest_component"] = {
-        str(phase): pair(
-            [largest_component(v, phase) for v in volumes],
-            [largest_component(v, phase) for v in real],
-        )
-        for phase in range(phases)
-    }
-    result["tilt_phase1"] = {
-        "generated": tilt_summary(volumes),
-        "real": tilt_summary(real),
-    }
-    return result
+
+
+def mean_chord(volume, phase, axis):
+    """Mean length of the phase's runs along axis."""
+    lines = np.moveaxis(np.asarray(volume) == phase, axis, -1)
+    lines = lines.reshape(-1, lines.shape[-1])
+    edges = np.diff(np.pad(lines, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    return float(lines.sum() / max((edges == 1).sum(), 1))
 
 
 def largest_component(volume, phase):
@@ -216,82 +276,20 @@ def largest_component(volume, phase):
     return float(sizes.max() / sizes.sum())
 
 
-def pair(generated, real):
+def describe_tilt(volumes):
+    labels = [volume.numpy() for volume in volumes]
+    single = [tilt_balance([volume], GRAPHITE) for volume in labels]
+    slopes = [component_slopes(volume, GRAPHITE) for volume in labels]
     return {
-        "generated": mean_std([float(value) for value in generated]),
-        "real": mean_std([float(value) for value in real]),
-        "real_values": [float(value) for value in real],
-    }
-
-
-def section_summary(volumes, real, phases):
-    """Section errors per plane against all real sections, on the scale of the
-    errors between the real volumes themselves."""
-    planes = {}
-    for axis, name in enumerate(PLANES):
-        reference = section_statistics(pick_sections(real, axis, phases))
-        fake = section_statistics(pick_sections(volumes, axis, phases))
-        split = compare_sections(
-            section_statistics(pick_sections(real[:1], axis, phases)),
-            section_statistics(pick_sections(real[1:], axis, phases)),
-        )
-        errors = compare_sections(reference, fake)
-        planes[name] = {
-            "errors": errors._asdict(),
-            "real_split": split._asdict(),
-            "structure": normalized(errors, split),
+        name: tilt_summary(stats)
+        | {
+            "mean_abs": float(
+                np.abs(np.concatenate([values[name] for values in slopes])).mean()
+            ),
+            "per_volume": [balance[name]["balance"] for balance in single],
         }
-    side = [planes[name]["structure"] for name in ("xz", "yz")]
-    return {
-        "planes": planes,
-        "structure": float(np.mean([p["structure"] for p in planes.values()])),
-        "structure_xy": planes["xy"]["structure"],
-        "structure_side": float(np.mean(side)),
+        for name, stats in tilt_balance(labels, GRAPHITE).items()
     }
-
-
-def profile_summary(volumes, real, phases):
-    """Phase fractions per depth slice and in equal depth bands."""
-
-    def profiles(items):
-        return np.stack(
-            [
-                [(v == phase).float().mean((1, 2)).numpy() for phase in range(phases)]
-                for v in items
-            ]
-        )
-
-    fake, true = profiles(volumes), profiles(real)
-    depth = fake.shape[-1]
-    bands = fake.reshape(*fake.shape[:2], BANDS, depth // BANDS).mean(-1)
-    real_bands = true.reshape(*true.shape[:2], BANDS, depth // BANDS).mean(-1)
-    return {
-        "generated": fake.mean(0).tolist(),
-        "generated_std": fake.std(0, ddof=1).tolist(),
-        "real": true.mean(0).tolist(),
-        "mean_abs_error": np.abs(fake.mean(0) - true.mean(0)).mean(1).tolist(),
-        "bands": {
-            "generated": bands.mean(0).tolist(),
-            "generated_std": bands.std(0, ddof=1).tolist(),
-            "real": real_bands.mean(0).tolist(),
-        },
-    }
-
-
-def tilt_summary(volumes):
-    labels = [v.numpy() for v in volumes]
-    balance = tilt_balance(labels, GRAPHITE)
-    slopes = [component_slopes(v, GRAPHITE) for v in labels]
-    result = {}
-    for name, stats in balance.items():
-        values = np.concatenate([s[name] for s in slopes])
-        result[name] = {key: stats[key] for key in TILT_KEYS} | {
-            "mean_abs": float(np.abs(values).mean()),
-            "per_volume": [
-                tilt_balance([v], GRAPHITE)[name]["balance"] for v in labels
-            ],
-        }
-    return result
 
 
 if __name__ == "__main__":

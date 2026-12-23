@@ -9,6 +9,37 @@ from pydantic import (
     PositiveInt,
 )
 
+# Fixed settings, from the papers the method follows; not in the sample files.
+# Diffusion-GAN VP schedule (Xiao et al. 2022).
+BETA_MIN, BETA_MAX = 0.1, 20.0
+# Time/latent embedding widths of the denoiser and critics.
+EMBEDDING_CHANNELS = 128
+LATENT_CHANNELS = 64
+# Sine-cosine pairs of the depth encoding (src/data/depth.py).
+DEPTH_FREQUENCIES = 4
+# Smallest critic pyramid scale.
+PYRAMID_MIN_SIZE = 16
+# R3GAN optimizer and burn-in (Huang et al. 2024): Adam beta1 0, beta2 0.9 -> 0.99,
+# learning rate and R1/R2 weight to 1/4 and 1/10 over the burn-in.
+ADAM_BETA1 = 0.0
+BETA2_START, BETA2_END = 0.9, 0.99
+BURN_IN_LR_SCALE = 0.25
+BURN_IN_PENALTY_SCALE = 0.1
+# Gaps of the phase-pair statistics and the free error of each loss.
+TRANSITION_MAX_GAP = 8
+MIRROR_MAX_GAP = 4
+MIRROR_TOLERANCE = 0.02
+CONSISTENCY_TOLERANCE = 0.005
+# SR noise conditioning augmentation (Ho et al. 2022): with this probability the
+# coarse input gets noise of a level drawn from [0, CORRUPTION_STRENGTH].
+CORRUPTION_PROBABILITY = 0.5
+CORRUPTION_STRENGTH = 0.2
+# RePaint (Lugmayr et al. 2022) with anchors: each guided step runs this many
+# times, the anchored voxels set to their noised values and the state noised
+# back one step between runs. Over 8 seeds 5 runs raised the anchor match from
+# 91.5% to 96.8% and evened the change next to the anchor planes; 10 added little.
+RESAMPLE_ROUNDS = 5
+
 Plane = Literal["xy", "xz", "yz"]
 BelowOne = Annotated[float, Field(ge=0, lt=1)]
 Folders = Annotated[tuple[str, ...], Field(min_length=1)]
@@ -52,38 +83,6 @@ class Data(Settings):
     @property
     def scale(self):
         return self.sr_size // self.lr_size
-
-
-# Fixed settings, from the papers the method follows; not in the sample files.
-# Diffusion-GAN VP schedule (Xiao et al. 2022).
-BETA_MIN, BETA_MAX = 0.1, 20.0
-# Time/latent embedding widths of the denoiser and critics.
-EMBEDDING_CHANNELS = 128
-LATENT_CHANNELS = 64
-# Sine-cosine pairs of the depth encoding (src/data/depth.py).
-DEPTH_FREQUENCIES = 4
-# Smallest critic pyramid scale.
-PYRAMID_MIN_SIZE = 16
-# R3GAN optimizer and burn-in (Huang et al. 2024): Adam beta1 0, beta2 0.9 -> 0.99,
-# learning rate and R1/R2 weight to 1/4 and 1/10 over the burn-in.
-ADAM_BETA1 = 0.0
-BETA2_START, BETA2_END = 0.9, 0.99
-BURN_IN_LR_SCALE = 0.25
-BURN_IN_PENALTY_SCALE = 0.1
-# Gaps of the phase-pair statistics and the free error of each loss.
-TRANSITION_MAX_GAP = 8
-MIRROR_MAX_GAP = 4
-MIRROR_TOLERANCE = 0.02
-CONSISTENCY_TOLERANCE = 0.005
-# SR noise conditioning augmentation (Ho et al. 2022): with this probability the
-# coarse input gets noise of a level drawn from [0, CORRUPTION_STRENGTH].
-CORRUPTION_PROBABILITY = 0.5
-CORRUPTION_STRENGTH = 0.2
-# RePaint (Lugmayr et al. 2022) with anchors: each guided step runs this many
-# times, the anchored voxels set to their noised values and the state noised
-# back one step between runs. Over 8 seeds 5 runs raised the anchor match from
-# 91.5% to 96.8% and evened the change next to the anchor planes; 10 added little.
-RESAMPLE_ROUNDS = 5
 
 
 class Generator(Settings):
@@ -179,6 +178,7 @@ class LRConfig(Settings):
 
     @property
     def patch_size(self):
+        """Voxels per edge of the generated training volumes."""
         return self.data.lr_size
 
     @property
@@ -186,13 +186,10 @@ class LRConfig(Settings):
         return self.data.sr_size / self.patch_size
 
 
-class SRConfig(Settings):
+class SRConfig(LRConfig):
     stage: Literal["sr"] = "sr"
-    nickname: str = ""
-    data: Data
     model: SRModel = SRModel()
     loss: SRLoss = SRLoss()
-    optim: Optim = Optim()
     train: SRTrain = SRTrain()
     lr_bank: LRBank = LRBank()
     source: Source = Source()
@@ -201,15 +198,6 @@ class SRConfig(Settings):
     def patch_size(self):
         return self.data.sr_size
 
-    @property
-    def pixels_per_voxel(self):
-        return 1.0
-
 
 CONFIG_TYPES = {"lr": LRConfig, "sr": SRConfig}
 STAGES = tuple(CONFIG_TYPES)
-
-
-def is_section(setting):
-    kind = setting.annotation
-    return isinstance(kind, type) and issubclass(kind, Settings)

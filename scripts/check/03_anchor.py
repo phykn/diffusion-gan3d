@@ -1,6 +1,7 @@
 import argparse
 import dataclasses
 import sys
+from itertools import zip_longest
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -10,16 +11,18 @@ from matplotlib.patches import Rectangle
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
-    add_generation_arguments,
+    add_guidance_argument,
+    add_run_arguments,
+    add_view_argument,
     depth_options,
-    non_negative_int,
-    prepare_check,
+    load_api,
     save_results,
-    show_volumes,
     write_json,
 )
-from src.api import LowResolutionAPI, PlaneAnchor
+from scripts.check.figures import black_to_white, show_labels, view_volumes
+from src.api import PlaneAnchor
 from src.axes import PLANES
+from src.cli import non_negative_int
 from src.console import field, metric, path_field, section, status
 from src.data.images import read_labels
 from src.stats.anchor import (
@@ -27,22 +30,28 @@ from src.stats.anchor import (
     measure_distance_divergence,
     measure_slice_smoothness,
 )
-from src.stats.labels import voxel_accuracy
 
-DISPLAY_DISTANCES = (0, 1, 2, 4, 8, 16, 32, 64)
+STRIP_DISTANCES = (0, 1, 2, 4, 8, 16, 32, 64)
+STRIP_COLUMNS = 5
+
+
+@dataclasses.dataclass(frozen=True)
+class AnchorPlanes:
+    """The anchors of one check, the volume slices they set and the labels
+    [N, H, W] that those slices should get."""
+
+    anchors: list
+    indices: list
+    labels: torch.Tensor
+    # The file and crop of a real image.
+    source: dict | None = None
 
 
 def main(argv=None):
-    parser, args = parse_args(argv)
-    check_anchors(args, parser)
-
-
-def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Guide an LR sample with anchor planes: sections of a "
         "generated reference, or one boundary plane from a real image."
     )
-    add_generation_arguments(parser)
     parser.add_argument(
         "--plane",
         choices=PLANES,
@@ -66,87 +75,45 @@ def parse_args(argv):
         choices=("start", "end"),
         help="Boundary plane of --anchor (default: start).",
     )
+    add_guidance_argument(parser)
+    add_run_arguments(parser, "lr")
+    add_view_argument(parser)
     args = parser.parse_args(argv)
     args.axis = PLANES.index(args.plane)
     if args.side is not None and args.anchor is None:
         parser.error("--side needs --anchor.")
     if args.anchor is not None:
         args.side = args.side or "start"
-    return parser, args
+    check_anchors(args, parser)
 
 
 def check_anchors(args, parser):
     section("Anchor check")
-    prepare_check(args, __file__)
-    api = LowResolutionAPI(args.weight, args.device)
+    api = load_api(args, __file__, "lr")
     if args.anchor is None:
-        setup = reference_anchors(args, api, parser)
+        planes = reference_planes(args, api, parser)
     else:
-        setup = real_anchor(args, api)
-    indices, labels = setup.indices, setup.labels
-    if indices:
+        planes = real_plane(args, api)
+    if planes.indices:
         field("Guidance", f"{args.guidance:.2f}")
     options = {"seed": args.seed + 1, **depth_options(args)}
     status("Generating anchored sample")
-    generated = api.generate(setup.anchors, guidance=args.guidance, **options)
+    anchored = api.generate(planes.anchors, guidance=args.guidance, **options)
     # The same noise without anchors shows what the anchors changed.
     baseline = api.generate(**options)
-    save_results(generated, args, api.num_phases)
-
-    profile = measure_distance_divergence(generated, baseline, indices, args.axis)
-    smoothness = measure_slice_smoothness(generated, indices, args.axis, baseline)
-    if labels is None:
-        match = anchor_accuracy(generated, setup.target, indices, args.axis)
-    else:
-        match = voxel_accuracy(generated.movedim(args.axis, 0)[indices[0]], labels)
-    section("Quality")
-    metric("Anchor match", format_percent(match))
-    report = {
-        "plane": args.plane,
-        "indices": list(indices),
-        "guidance": args.guidance,
-        "anchor": setup.source,
-        "side": args.side,
-        "anchor_match": match,
-        "smoothness": dataclasses.asdict(smoothness),
-        "divergence": list(profile),
-    }
-    if labels is not None:
-        boundary = measure_boundaries(generated, indices, args.axis)
-        metric(
-            "First change",
-            f"{format_percent(boundary.anchor_change)} vs ordinary "
-            f"{format_percent(boundary.ordinary_change)} "
-            f"({format_ratio(boundary.change_ratio)})",
-        )
-        report["boundary"] = dataclasses.asdict(boundary)
-    print_anchor_effect(smoothness, profile, "anchor" if labels is None else "boundary")
+    save_results(anchored, args, api.num_phases)
+    report = report_anchors(args, planes, anchored, baseline)
     path_field("Report", write_json(args.out / "anchor.json", report))
-    if labels is not None:
-        render_strip(
-            generated,
-            labels,
-            args.axis,
-            args.side,
-            api.num_phases,
-            args.out / "volume_continuation.png",
-        )
-    show_volumes(args, unanchored=baseline, anchored=generated)
+    if args.anchor is not None:
+        path = args.out / "volume_continuation.png"
+        save_strip(anchored, planes.labels[0], args, api.num_phases, path)
+        path_field("Figure", path)
+    if args.view:
+        view_volumes(unanchored=baseline, anchored=anchored)
 
 
-@dataclasses.dataclass
-class AnchorSetup:
-    """The anchors of one check: sections of a generated reference (target),
-    or one real boundary plane (labels, source)."""
-
-    anchors: list
-    indices: tuple
-    target: torch.Tensor | None = None
-    labels: torch.Tensor | None = None
-    source: dict | None = None
-
-
-def reference_anchors(args, api, parser):
+def reference_planes(args, api, parser):
+    """Evenly spread sections of a generated reference volume."""
     patch = api.lr_size
     count = args.count if args.guidance > 0 else 0
     if count > patch:
@@ -154,93 +121,100 @@ def reference_anchors(args, api, parser):
     status("Generating reference")
     reference = api.generate(seed=args.seed, **depth_options(args))
     sections = reference.movedim(args.axis, 0)
-    indices = select_indices(sections.shape[0], count)
+    indices = [(2 * index + 1) * patch // (2 * count) for index in range(count)]
     anchors = [
         PlaneAnchor(sections[index], plane=args.plane, at=index) for index in indices
     ]
-    field("Anchors", f"{len(indices)} {args.plane} planes")
-    return AnchorSetup(anchors, indices, target=reference)
+    field("Anchors", f"{count} {args.plane} planes")
+    return AnchorPlanes(anchors, indices, sections[indices])
 
 
-def real_anchor(args, api):
-    patch = api.lr_size
-    index = 0 if args.side == "start" else patch - 1
-    image, crop, height = load_anchor_image(args.anchor, api)
+def real_plane(args, api):
+    """The center crop of a real image on a boundary plane."""
+    labels = read_labels(args.anchor)
+    height, width = labels.shape
+    size, patch = api.sr_size, api.lr_size
+    if height < size or width < size:
+        raise ValueError(f"anchor image must contain a {size} x {size} crop.")
+    top, left = (height - size) // 2, (width - size) // 2
+    crop = torch.from_numpy(labels[top : top + size, left : left + size].copy())
+    image = api.prepare_image(crop.long())
     # A real xz/yz image puts the volume at the depth of its crop, in a
     # coating as thick as the image, unless the flags say otherwise.
     if args.axis != 0:
         if args.depth_origin is None:
-            args.depth_origin = float(crop[0])
+            args.depth_origin = float(top)
         if args.depth_extent is None:
             args.depth_extent = float(height)
-    field("Anchor", f"{args.anchor.resolve()}, crop {crop} -> input {patch} x {patch}")
+    path, region = args.anchor.resolve(), (top, left, size, size)
+    index = 0 if args.side == "start" else patch - 1
+    field("Anchor", f"{path}, crop {region} -> input {patch} x {patch}")
     field("Boundary", f"{args.plane}, {args.side} plane {index}")
-    return AnchorSetup(
+    return AnchorPlanes(
         [PlaneAnchor(image, plane=args.plane, at=index)],
-        (index,),
-        labels=image.argmax(0),
-        source={"path": str(args.anchor.resolve()), "crop": list(crop)},
+        [index],
+        image.argmax(0)[None],
+        source={"path": str(path), "crop": list(region)},
     )
 
 
-def load_anchor_image(path, api):
-    """Center crop of one training patch resized to the LR grid, the crop, and the
-    image height."""
-    values = read_labels(path)
-    height, width = values.shape
-    size = api.sr_size
-    if height < size or width < size:
-        raise ValueError(f"anchor image must contain a {size} x {size} crop.")
-    top, left = (height - size) // 2, (width - size) // 2
-    crop = torch.from_numpy(values[top : top + size, left : left + size].copy())
-    return api.prepare_image(crop.long()), (top, left, size, size), height
-
-
-def select_indices(size, count):
-    """count section indices spread evenly over size."""
-    if count < 0 or count > size:
-        raise ValueError("count must be between 0 and the volume depth.")
-    return tuple((2 * index + 1) * size // (2 * count) for index in range(count))
-
-
-def anchor_accuracy(vol, target, indices, axis):
-    """Voxel accuracy on the anchored planes only."""
-    if not indices:
-        return None
-    index = torch.tensor(indices, dtype=torch.long)
-    actual = vol.movedim(axis, 0).index_select(0, index)
-    expected = target.movedim(axis, 0).index_select(0, index)
-    return voxel_accuracy(actual, expected)
-
-
-def print_anchor_effect(smoothness, profile, label):
+def report_anchors(args, planes, anchored, baseline):
+    """Print how the anchors were met and what they changed; returns the report."""
+    indices = planes.indices
+    match = None
+    if indices:
+        actual = anchored.movedim(args.axis, 0)[indices]
+        match = float((actual == planes.labels).double().mean())
+    profile = measure_distance_divergence(anchored, baseline, indices, args.axis)
+    smoothness = measure_slice_smoothness(anchored, indices, args.axis, baseline)
+    report = {
+        "plane": args.plane,
+        "indices": indices,
+        "guidance": args.guidance,
+        "anchor": planes.source,
+        "side": args.side,
+        "anchor_match": match,
+        "smoothness": dataclasses.asdict(smoothness),
+        "divergence": profile,
+    }
+    section("Quality")
+    metric("Anchor match", format_percent(match))
+    if args.anchor is not None:
+        boundary = measure_boundaries(anchored, indices, args.axis)
+        report["boundary"] = dataclasses.asdict(boundary)
+        metric(
+            "First change",
+            f"{format_percent(boundary.anchor_change)} vs ordinary "
+            f"{format_percent(boundary.ordinary_change)} "
+            f"({format_ratio(boundary.change_ratio)})",
+        )
     peak = ""
-    if smoothness.peak_anchor_distance is not None:
+    if indices:
         peak = f" at distance {smoothness.peak_anchor_distance}"
     metric(
         "Smoothness",
         f"p95 {format_ratio(smoothness.p95_ratio)}, "
         f"peak {format_ratio(smoothness.max_ratio)}{peak}",
     )
-    if smoothness.reversal_rate is not None:
-        metric(
-            "Surface bumps",
-            f"{smoothness.reversal_rate:.2%} vs baseline "
-            f"{format_percent(smoothness.baseline_reversal_rate)} "
-            f"({format_ratio(smoothness.reversal_ratio)})",
-        )
-    if profile:
-        metric("Anchor effect", format_profile(profile, label))
+    metric(
+        "Surface bumps",
+        f"{smoothness.reversal_rate:.2%} vs baseline "
+        f"{format_percent(smoothness.baseline_reversal_rate)} "
+        f"({format_ratio(smoothness.reversal_ratio)})",
+    )
+    if indices:
+        near = "anchor" if args.anchor is None else "boundary"
+        metric("Anchor effect", f"{near} {format_profile(profile)}")
+    return report
 
 
-def format_profile(values, near_label):
-    valid = [(d, value) for d, value in enumerate(values) if value is not None]
-    if not valid:
-        return "n/a"
-    mean = sum(value for _, value in valid) / len(valid)
-    distance, farthest = valid[-1]
+def format_profile(profile):
+    """The change at the anchors, its mean and the change farthest from them."""
+    known = [(d, value) for d, value in enumerate(profile) if value is not None]
+    mean = sum(value for _, value in known) / len(known)
+    distance, farthest = known[-1]
     return (
-        f"{near_label} {format_percent(valid[0][1])}, mean {format_percent(mean)}, "
+        f"{format_percent(known[0][1])}, mean {format_percent(mean)}, "
         f"farthest {format_percent(farthest)} at distance {distance}"
     )
 
@@ -253,40 +227,33 @@ def format_ratio(value):
     return "n/a" if value is None else f"{value:.2f}x"
 
 
-def render_strip(volume, anchor, axis, side, num_phases, output):
-    slices = volume.movedim(axis, 0)
-    if side == "end":
+def save_strip(volume, anchor, args, num_phases, path):
+    """The anchor image and the generated slices at growing distances from it."""
+    slices = volume.movedim(args.axis, 0)
+    if args.side == "end":
         slices = slices.flip(0)
     last = len(slices) - 1
-    distances = tuple(distance for distance in DISPLAY_DISTANCES if distance < last)
-    distances += (last,)
-    images = (anchor,) + tuple(slices[distance] for distance in distances)
-    index = 0 if side == "start" else last
-    titles = (f"Condition input (target)\n{PLANES[axis]}, index {index}",) + tuple(
-        (
-            f"Generated output\n{PLANES[axis]}, index {index}"
-            if distance == 0
-            else f"Generated d={distance}"
-        )
-        for distance in distances
-    )
-    columns = 5
-    rows = (len(images) + columns - 1) // columns
+    index = 0 if args.side == "start" else last
+    place = f"{args.plane}, index {index}"
+    images = [
+        (f"Condition input (target)\n{place}", anchor),
+        (f"Generated output\n{place}", slices[0]),
+    ]
+    distances = [distance for distance in STRIP_DISTANCES[1:] if distance < last]
+    for distance in (*distances, last):
+        images.append((f"Generated d={distance}", slices[distance]))
+    rows = -(-len(images) // STRIP_COLUMNS)
     figure, panels = plt.subplots(
-        rows, columns, squeeze=False, figsize=(12, 2.5 * rows)
+        rows, STRIP_COLUMNS, squeeze=False, figsize=(12, 2.5 * rows)
     )
-    cmap = plt.get_cmap("gray", num_phases)
-    for panel, image, title in zip(panels.flat, images, titles, strict=False):
-        panel.imshow(
-            image.numpy(),
-            cmap=cmap,
-            vmin=-0.5,
-            vmax=num_phases - 0.5,
-            interpolation="nearest",
-        )
-        panel.set_title(title)
-        panel.axis("off")
-    panels.flat[0].add_patch(
+    for panel, image in zip_longest(panels.flat, images):
+        if image is None:
+            panel.axis("off")
+        else:
+            show_labels(
+                panel, image[1], num_phases, image[0], black_to_white(num_phases)
+            )
+    panels[0, 0].add_patch(
         Rectangle(
             (-0.5, -0.5),
             anchor.shape[1],
@@ -296,12 +263,9 @@ def render_strip(volume, anchor, axis, side, num_phases, output):
             linewidth=3.0,
         )
     )
-    for panel in tuple(panels.flat)[len(images) :]:
-        panel.axis("off")
-    figure.suptitle(f"One-sided continuation from the {side} plane")
+    figure.suptitle(f"One-sided continuation from the {args.side} plane")
     figure.tight_layout()
-    figure.savefig(output, dpi=160, bbox_inches="tight")
-    path_field("Figure", output)
+    figure.savefig(path, dpi=160, bbox_inches="tight")
     plt.close(figure)
 
 

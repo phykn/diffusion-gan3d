@@ -1,27 +1,23 @@
+"""Exported generators: the EMA weights with their settings. An SR export
+carries the LR export it refines."""
+
 from collections.abc import Mapping
 from pathlib import Path
 
 import torch
 
 from src.config.build import build_config, to_dict
-from src.config.schema import (
-    BETA_MAX,
-    BETA_MIN,
-    DEPTH_FREQUENCIES,
-    EMBEDDING_CHANNELS,
-    LATENT_CHANNELS,
-)
-from src.data.depth import depth_channels
+from src.config.schema import BETA_MAX, BETA_MIN, EMBEDDING_CHANNELS, LATENT_CHANNELS
+from src.data.depth import DEPTH_CHANNELS
 from src.model.denoiser import Denoiser3D
 from src.model.diffusion import Diffusion
-from src.storage import torch_save
 
 FORMAT = "diffusion-gan3d.export"
 VERSION = 5
-STAGE_NAMES = {"lr": "LR", "sr": "SR"}
 
 
 def export_payload(config, step, model, lr=None):
+    """What an export file holds; model is the state dict of the weights."""
     if (config.stage == "sr") != (lr is not None):
         raise ValueError("an SR export carries its LR export; an LR export does not.")
     payload = {
@@ -31,20 +27,13 @@ def export_payload(config, step, model, lr=None):
         "step": int(step),
         "config": to_dict(config),
         "model": {
-            key: value.detach().to(device="cpu", dtype=torch.float32).clone()
-            if value.is_floating_point()
-            else value.detach().cpu().clone()
-            for key, value in model.items()
+            name: value.detach().to("cpu", torch.float32, copy=True)
+            for name, value in model.items()
         },
     }
     if lr is not None:
-        check_export(lr, "lr")
-        payload["lr"] = dict(lr)
+        payload["lr"] = check_export(lr, "lr")
     return payload
-
-
-def write_export(path, payload, *, overwrite=True):
-    return torch_save(dict(payload), path, overwrite=overwrite)
 
 
 def read_export(weights, stage):
@@ -66,15 +55,14 @@ def resolve_export(weights):
 
 
 def check_export(payload, stage, path=None):
-    name = STAGE_NAMES[stage]
-    where = "" if path is None else f": {path}"
     if (
         not isinstance(payload, Mapping)
         or payload.get("format") != FORMAT
         or payload.get("version") != VERSION
         or payload.get("stage") != stage
     ):
-        raise ValueError(f"not a v{VERSION} {name} export{where}.")
+        where = "" if path is None else f": {path}"
+        raise ValueError(f"not a v{VERSION} {stage.upper()} export{where}.")
     if stage == "sr":
         check_export(payload.get("lr"), "lr", path)
     return dict(payload)
@@ -84,6 +72,19 @@ def export_config(payload):
     return build_config(payload["config"])
 
 
+def check_lr_source(lr, sr):
+    """Raise if the SR settings differ from the LR ones the SR model depends on."""
+    differences = []
+    for name in ("sr_size", "lr_size", "num_phases", "depth_extent"):
+        theirs, mine = getattr(lr.data, name), getattr(sr.data, name)
+        if theirs != mine:
+            differences.append(f"data.{name} {theirs} (LR) != {mine} (SR)")
+    if differences:
+        raise ValueError(
+            "the LR model does not fit these SR settings: " + "; ".join(differences)
+        )
+
+
 def load_denoiser(payload, config):
     model = build_denoiser(config)
     model.load_state_dict(payload["model"], strict=True)
@@ -91,13 +92,12 @@ def load_denoiser(payload, config):
 
 
 def build_denoiser(config):
-    generator = config.model.generator
     return Denoiser3D(
         num_phases=config.data.num_phases,
-        channels=generator.channels,
+        channels=config.model.generator.channels,
         embedding_channels=EMBEDDING_CHANNELS,
         latent_channels=LATENT_CHANNELS,
-        depth_channels=depth_channels(DEPTH_FREQUENCIES),
+        depth_channels=DEPTH_CHANNELS,
         gradient_checkpointing=config.model.gradient_checkpointing,
         coarse_enabled=config.stage == "sr",
     )
@@ -105,23 +105,3 @@ def build_denoiser(config):
 
 def build_diffusion(config):
     return Diffusion(config.model.diffusion.num_steps, BETA_MIN, BETA_MAX)
-
-
-def check_lr_source(lr, sr):
-    """Raise if the SR settings differ from the LR ones the SR model depends on."""
-    differences = []
-    for key in (
-        "data.sr_size",
-        "data.lr_size",
-        "data.num_phases",
-        "data.depth_extent",
-    ):
-        section, name = key.split(".")
-        mine = getattr(getattr(sr, section), name)
-        theirs = getattr(getattr(lr, section), name)
-        if mine != theirs:
-            differences.append(f"{key} {theirs} (LR) != {mine} (SR)")
-    if differences:
-        raise ValueError(
-            "the LR model does not fit these SR settings: " + "; ".join(differences)
-        )

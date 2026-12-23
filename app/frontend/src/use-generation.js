@@ -17,7 +17,7 @@ function retryAfter(delay, signal) {
   })
 }
 
-export function phaseFractions(values, numPhases) {
+function phaseFractions(values, numPhases) {
   const counts = new Array(numPhases).fill(0)
   for (const label of values) if (label < numPhases) counts[label]++
   return counts.map(count => count / values.length)

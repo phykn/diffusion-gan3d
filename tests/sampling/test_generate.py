@@ -3,7 +3,6 @@ import torch
 
 import src.api
 from src.api import LowResolutionAPI, SuperResolutionAPI
-from src.config.schema import DEPTH_FREQUENCIES
 from src.data.depth import encode_depth
 from src.sampling.inputs import TileInputs
 from src.sampling.targets import FractionTarget
@@ -47,15 +46,13 @@ def test_each_z_tile_gets_the_depth_of_its_rows(tiny_api, monkeypatch):
     tiny_api.generate(seed=0, depth_origin=origin, depth_extent=extent, **options)
     plan = tiny_api.plan(**options)
     spacing = tiny_api.pixels_per_voxel
-    frequencies = DEPTH_FREQUENCIES
     starts = sorted({tile.source[0].start for tile, _ in calls})
     assert len(starts) == 2
     for tile, result in calls:
         rows = torch.arange(tile.source[0].start, tile.source[0].stop) - plan.margin
         source = origin + (rows + 0.5) * spacing
         depths = (2 * source / extent - 1).clamp(-1, 1)
-        expected = encode_depth(depths[None], frequencies)
-        torch.testing.assert_close(result["depth"], expected)
+        torch.testing.assert_close(result["depth"], encode_depth(depths[None]))
 
 
 def test_the_denoiser_reads_no_margin_rows_beyond_the_coating(tiny_api, monkeypatch):

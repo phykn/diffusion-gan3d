@@ -1,10 +1,13 @@
+"""How a volume is cut into overlapping tiles."""
+
 import math
-from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import pairwise, product
 
 import torch
+
+from src.sampling.checks import check_non_negative, parse_shape
 
 
 @dataclass(frozen=True)
@@ -12,6 +15,7 @@ class Tile:
     # The denoiser reads `source`; the tile alone writes the result of `target`.
     source: tuple
     target: tuple
+    # Overlap with the tile before and after it, per axis.
     blend_widths: tuple
 
     @property
@@ -27,13 +31,9 @@ class TilePlan:
     overlap: int
     tile_shape: tuple
     region_shape: tuple
+    # Per axis: where each tile starts, and where two neighbours meet.
     tile_starts: tuple
     seams: tuple
-
-    @property
-    def offsets(self):
-        """Where the output starts in the region, per axis."""
-        return (self.margin,) * 3
 
     @property
     def tiles_per_axis(self):
@@ -46,36 +46,40 @@ class TilePlan:
     # Built on first use, so counting the tiles of a huge request stays cheap.
     @cached_property
     def tiles(self):
-        tiles = []
         # z varies slowest: the sampler finishes one z layer of tiles at a time.
-        for positions in product(*(range(count) for count in self.tiles_per_axis)):
-            source, target, blend_widths = [], [], []
-            for axis, position in enumerate(positions):
-                is_first = position == 0
-                is_last = position + 1 == self.tiles_per_axis[axis]
-                start = self.tile_starts[axis][position]
-                seams = self.seams[axis]
-                source.append(slice(start, start + self.tile_shape[axis]))
-                target.append(
-                    slice(
-                        0 if is_first else seams[position - 1],
-                        self.region_shape[axis] if is_last else seams[position],
-                    )
-                )
-                blend_widths.append(
-                    (0 if is_first else self.overlap, 0 if is_last else self.overlap)
-                )
-            tiles.append(Tile(tuple(source), tuple(target), tuple(blend_widths)))
-        return tuple(tiles)
+        return tuple(
+            Tile(*zip(*parts)) for parts in product(*map(self._axis_parts, range(3)))
+        )
 
     @property
     def output_seams(self):
+        """The seams inside the output, in output coordinates."""
         return tuple(
-            tuple(seam - offset for seam in seams if offset < seam < size + offset)
-            for seams, size, offset in zip(
-                self.seams, self.output_shape, self.offsets, strict=True
-            )
+            tuple(seam - self.margin for seam in seams if 0 < seam - self.margin < size)
+            for seams, size in zip(self.seams, self.output_shape, strict=True)
         )
+
+    def _axis_parts(self, axis):
+        """(source, target, blend widths) of each tile along one axis."""
+        starts, edge = self.tile_starts[axis], self.tile_shape[axis]
+        bounds = (0, *self.seams[axis], self.region_shape[axis])
+        last = len(starts) - 1
+        return [
+            (
+                slice(start, start + edge),
+                slice(bounds[index], bounds[index + 1]),
+                (self.overlap if index else 0, self.overlap if index < last else 0),
+            )
+            for index, start in enumerate(starts)
+        ]
+
+
+def choose_margin(config):
+    """Voxels generated around the output and cut off again: one cell of the
+    coarsest U-Net level for LR, at least 8 in whole LR cells for SR."""
+    if config.stage == "sr":
+        return math.lcm(8, config.data.scale)
+    return 2 ** (len(config.model.generator.channels) - 1)
 
 
 def make_plan(output_shape, patch, margin, overlap):
@@ -83,7 +87,6 @@ def make_plan(output_shape, patch, margin, overlap):
     output and a margin around it, sharing overlap voxels with each neighbour."""
     output_shape = parse_shape(output_shape, "output shape")
     patch = parse_shape(patch, "patch")
-    check_non_negative(margin, "margin")
     check_non_negative(overlap, "overlap")
     region_shape = tuple(size + 2 * margin for size in output_shape)
     tile_shape = tuple(
@@ -112,34 +115,8 @@ def make_plan(output_shape, patch, margin, overlap):
     )
 
 
-def parse_shape(value, name):
-    if isinstance(value, int) and not isinstance(value, bool):
-        shape = (value, value, value)
-    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
-        shape = tuple(value)
-    else:
-        raise TypeError(f"{name} must be an integer or three integers.")
-    if len(shape) != 3 or any(
-        not isinstance(size, int) or isinstance(size, bool) or size < 1
-        for size in shape
-    ):
-        raise ValueError(f"{name} must contain exactly three positive integers.")
-    return shape
-
-
-def check_non_negative(value, name):
-    if type(value) is not int or value < 0:
-        raise ValueError(f"{name} must be a non-negative integer.")
-    return value
-
-
-def choose_sr_margin(scale):
-    # The smallest multiple of both 8 voxels and the scale, so the margin is
-    # whole LR cells.
-    return math.lcm(8, scale)
-
-
 def build_tile_window(tile, overlap, device):
+    """The blend weight [1, 1, *tile] of a tile's voxels."""
     z, y, x = (
         _build_axis_window(length, overlap, before, after, device)
         for length, (before, after) in zip(tile.shape, tile.blend_widths, strict=True)

@@ -3,14 +3,7 @@ import torch
 
 from src.model.diffusion import Diffusion
 
-
-def _extract(
-    values,
-    indices,
-    reference,
-):
-    selected = values.index_select(0, indices)
-    return selected.reshape(reference.shape[0], *([1] * (reference.ndim - 1)))
+DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
 
 def test_vp_schedule_is_monotonic():
@@ -27,30 +20,26 @@ def test_vp_schedule_is_monotonic():
     assert bool(torch.all((process.betas[1:] > 0) & (process.betas[1:] < 1)))
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_small_schedule_preserves_noise_and_posterior(dtype):
     process = Diffusion(4, beta_min=0.0, beta_max=1e-8)
     clean = torch.zeros(1, 1, dtype=dtype)
-    noisy = process.mix_noise(clean, torch.tensor([2]), torch.ones_like(clean))
+    noisy = process.add_noise(clean, 2, torch.ones_like(clean))
     expected = (-torch.expm1(torch.tensor(-1.25e-9, dtype=torch.float64))).sqrt()
+    assert noisy.dtype == dtype
     assert torch.allclose(noisy.float(), expected.float().reshape(1, 1), rtol=0.01)
 
     current = torch.ones_like(clean)
-    sample = process.sample_posterior(
-        current, current, 1, noise=torch.zeros_like(current)
-    )
-    assert torch.allclose(sample.float(), torch.ones_like(sample).float(), rtol=0.01)
+    sample = process.sample_posterior(current, current, 1, torch.zeros_like(current))
+    assert torch.allclose(sample.float(), torch.ones(1, 1), rtol=0.01)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("dtype", DTYPES)
 def test_small_schedule_preserves_markov_step_noise(dtype):
     process = Diffusion(4, beta_min=0.0, beta_max=1e-8)
     clean = torch.zeros(1, 1, dtype=dtype)
     previous, current = process.sample_pair(
-        clean,
-        0,
-        previous_noise=torch.zeros_like(clean),
-        step_noise=torch.ones_like(clean),
+        clean, 0, torch.zeros_like(clean), torch.ones_like(clean)
     )
     expected = (-torch.expm1(torch.tensor(-3.125e-10, dtype=torch.float64))).sqrt()
 
@@ -59,184 +48,44 @@ def test_small_schedule_preserves_markov_step_noise(dtype):
     assert torch.allclose(current.float(), expected.float().reshape(1, 1), rtol=0.01)
 
 
-def test_sample_pair_uses_correlated_markov_transition():
+@pytest.mark.parametrize("transition", [0, 4])
+def test_sample_pair_uses_correlated_markov_transition(transition):
     process = Diffusion(6, 0.1, 20.0)
     clean = torch.linspace(-1.0, 1.0, 2 * 2 * 3 * 3).reshape(2, 2, 3, 3)
     previous_noise = torch.linspace(1.0, -1.0, clean.numel()).reshape_as(clean)
     step_noise = torch.full_like(clean, 0.25)
-    transitions = torch.tensor([0, 4])
 
     previous, current = process.sample_pair(
-        clean,
-        transitions,
-        previous_noise=previous_noise,
-        step_noise=step_noise,
+        clean, transition, previous_noise, step_noise
     )
 
-    alpha_bar = _extract(process.alpha_bars, transitions, clean)
+    alpha_bar = process.alpha_bars[transition]
     want_prev = alpha_bar.sqrt() * clean + (1.0 - alpha_bar).sqrt() * previous_noise
-    alpha = _extract(process.alphas, transitions + 1, clean)
-    beta = _extract(process.betas, transitions + 1, clean)
+    alpha, beta = process.alphas[transition + 1], process.betas[transition + 1]
     want_curr = alpha.sqrt() * want_prev + beta.sqrt() * step_noise
-
     assert torch.allclose(previous, want_prev)
     assert torch.allclose(current, want_curr)
 
 
-def test_transition_zero_posterior_is_exactly_deterministic():
+def test_transition_zero_returns_the_prediction():
     process = Diffusion(4, 0.1, 20.0)
-    current = torch.randn(3, 1, 4, 4)
-    pred = torch.randn_like(current)
+    current, prediction = torch.randn(2, 3, 1, 4, 4)
     noise = torch.full_like(current, 1_000.0)
-    transitions = torch.zeros(current.shape[0], dtype=torch.long)
-
-    mean, variance = process.get_posterior(
-        current,
-        pred,
-        transitions,
-    )
-    sample = process.sample_posterior(
-        current,
-        pred,
-        0,
-        noise=noise,
-    )
-
-    assert torch.count_nonzero(variance).item() == 0
-    assert torch.allclose(mean, pred)
-    assert torch.equal(sample, pred)
+    assert process.sample_posterior(current, prediction, 0, noise) is prediction
 
 
-def test_transition_zero_skips_posterior_work(
-    monkeypatch,
-):
-    process = Diffusion(4, 0.1, 20.0)
-    current = torch.randn(1, 2, 4, 4)
-    pred = torch.randn_like(current)
-
-    def fail(*_args, **_kwargs):
-        raise AssertionError("transition zero must not compute posterior coefficients")
-
-    monkeypatch.setattr(process, "get_posterior", fail)
-
-    assert process.sample_posterior(current, pred, 0) is pred
-
-
-def test_scalar_and_uniform_tensor_transitions_are_equivalent():
+@pytest.mark.parametrize("transition", range(1, 6))
+def test_posterior_keeps_the_marginal_of_the_previous_state(transition):
+    # Drawing x_t from x_t+1 must give x_t's own mean and variance around x_0.
     process = Diffusion(6, 0.1, 20.0)
-    clean = torch.linspace(-1.0, 1.0, 2 * 2 * 3 * 3).reshape(2, 2, 3, 3)
-    current = clean.flip(-1)
-    prediction = clean.tanh()
-    previous_noise = torch.linspace(1.0, -1.0, clean.numel()).reshape_as(clean)
-    step_noise = torch.full_like(clean, 0.25)
-    posterior_noise = torch.full_like(clean, -0.5)
-    transitions = torch.full((clean.shape[0],), 3, dtype=torch.long)
-
-    scalar_pair = process.sample_pair(
-        clean,
-        3,
-        previous_noise=previous_noise,
-        step_noise=step_noise,
+    one, zero = torch.ones(1, 1), torch.zeros(1, 1)
+    mean = process.sample_posterior(
+        process.add_noise(one, transition + 1, zero), one, transition, zero
     )
-    tensor_pair = process.sample_pair(
-        clean,
-        transitions,
-        previous_noise=previous_noise,
-        step_noise=step_noise,
+    torch.testing.assert_close(mean, process.add_noise(one, transition, zero))
+    from_current = process.sample_posterior(
+        process.add_noise(zero, transition + 1, one), zero, transition, zero
     )
-    scalar_sample = process.sample_posterior(
-        current,
-        prediction,
-        3,
-        noise=posterior_noise,
-    )
-    tensor_sample = process.sample_posterior(
-        current,
-        prediction,
-        transitions,
-        noise=posterior_noise,
-    )
-
-    assert all(
-        torch.equal(scalar, tensor)
-        for scalar, tensor in zip(scalar_pair, tensor_pair, strict=True)
-    )
-    assert torch.equal(scalar_sample, tensor_sample)
-
-
-def test_mixed_posterior_transitions_preserve_deterministic_items():
-    process = Diffusion(5, 0.1, 20.0)
-    current = torch.randn(3, 2, 3, 3)
-    prediction = torch.randn_like(current)
-    noise = torch.randn_like(current)
-    transitions = torch.tensor([0, 2, 4])
-
-    mean, variance = process.get_posterior(current, prediction, transitions)
-    sample = process.sample_posterior(
-        current,
-        prediction,
-        transitions,
-        noise=noise,
-    )
-    expected = mean + variance.sqrt() * noise
-    expected[0] = prediction[0]
-
-    assert torch.equal(sample[0], prediction[0])
-    assert torch.allclose(sample, expected)
-
-
-def test_mix_noise_takes_one_state_per_batch_item():
-    process = Diffusion(5, 0.1, 20.0)
-    clean = torch.zeros(3, 1, 2, 2, 2)
-    noise = torch.ones_like(clean)
-    states = torch.tensor([0, 2, 5])
-
-    sample = process.mix_noise(clean, states, noise)
-    alpha_bar = _extract(process.alpha_bars, states, clean)
-
-    assert torch.allclose(sample, (1.0 - alpha_bar).sqrt())
-    assert torch.equal(sample[0], clean[0])
-    assert sample[1].mean() < sample[2].mean()
-
-
-def test_invalid_state_and_transition_ranges_are_rejected():
-    process = Diffusion(3, 0.1, 20.0)
-    values = torch.zeros(2, 1, 4, 4)
-
-    with pytest.raises(ValueError, match="transition must be between"):
-        process.sample_pair(values, 3, values, values)
-    with pytest.raises(ValueError, match="transition must be between"):
-        process.sample_posterior(values, values, torch.tensor([0, -1]), values)
-
-
-@pytest.mark.parametrize("state", [True, 0.5, torch.tensor([0.5, 1.5])])
-def test_diffusion_rejects_non_integer_states(state):
-    values = torch.zeros(2, 1, 2, 2)
-    with pytest.raises(ValueError, match="integer"):
-        Diffusion(3, 0.1, 20.0).sample_pair(values, state, values, values)
-
-
-def test_noise_is_required_above_transition_zero():
-    # Every draw comes from src.rng, so the schedule never draws its own noise.
-    process = Diffusion(3, 0.1, 20.0)
-    values = torch.zeros(2, 1, 2, 2)
-    with pytest.raises(ValueError, match="noise is required"):
-        process.sample_posterior(values, values, 1)
-    with pytest.raises(ValueError, match="noise must have shape"):
-        process.mix_noise(values, torch.tensor([1, 1]), None)
-    assert process.sample_posterior(values, values, 0) is values
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_cuda_posterior_does_not_read_host_scalars():
-    device = torch.device("cuda")
-    diffusion = Diffusion(2, 0.1, 20.0).to(device)
-    current = torch.randn(1, 2, 4, 4, 4, device=device)
-    time = torch.tensor([1], device=device)
-    with torch.profiler.profile(
-        activities=[torch.profiler.ProfilerActivity.CPU]
-    ) as profile:
-        diffusion.sample_posterior(current, current, time, torch.zeros_like(current))
-    assert not any(
-        event.key == "aten::_local_scalar_dense" for event in profile.key_averages()
-    )
+    from_noise = process.sample_posterior(zero, zero, transition, one)
+    std = (from_current.square() + from_noise.square()).sqrt()
+    torch.testing.assert_close(std, process.add_noise(zero, transition, one))

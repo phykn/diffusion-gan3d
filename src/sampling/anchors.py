@@ -4,10 +4,10 @@ from dataclasses import dataclass
 
 import torch
 
-from src.axes import PLANES
+from src.axes import AXES, AXIS_NAMES, PLANES
 from src.data.phases import encode_phases
 
-CONFLICT_TOLERANCE = 1e-5
+TOLERANCE = 1e-5
 
 
 @dataclass(frozen=True)
@@ -27,19 +27,42 @@ class PlaneAnchor:
 
 
 @dataclass(frozen=True)
-class _PlacedAnchor:
+class PlacedAnchor:
+    """An anchor in the coordinates of a region or tile."""
+
     values: torch.Tensor  # [K, h, w] in [-1, 1]
     axis: int
     index: int
     row: int
     col: int
 
-    @property
-    def plane_axes(self):
-        return tuple(axis for axis in range(3) if axis != self.axis)
+    def crop(self, tile):
+        """The part inside tile, in tile coordinates, or None."""
+        across = tile.source[self.axis]
+        if not across.start <= self.index < across.stop:
+            return None
+        rows, cols = (tile.source[axis] for axis in _plane_axes(self.axis))
+        height, width = self.values.shape[-2:]
+        top, left = max(self.row, rows.start), max(self.col, cols.start)
+        bottom = min(self.row + height, rows.stop)
+        right = min(self.col + width, cols.stop)
+        if top >= bottom or left >= right:
+            return None
+        return PlacedAnchor(
+            self.values[
+                :,
+                top - self.row : bottom - self.row,
+                left - self.col : right - self.col,
+            ],
+            self.axis,
+            self.index - across.start,
+            top - rows.start,
+            left - cols.start,
+        )
 
 
 def place_anchors(anchors, output_shape, num_phases, margin=0):
+    """Check the anchors and place them in the output region with its margin."""
     placed = []
     for anchor in anchors:
         if not isinstance(anchor, PlaneAnchor):
@@ -47,25 +70,24 @@ def place_anchors(anchors, output_shape, num_phases, margin=0):
         if anchor.plane not in PLANES:
             raise ValueError(f"anchor.plane must be one of {', '.join(PLANES)}.")
         axis = PLANES.index(anchor.plane)
-        normal = "zyx"[axis]
         # A bool would pass the range checks as 0 or 1.
         if type(anchor.at) is not int or not 0 <= anchor.at < output_shape[axis]:
             raise ValueError(
-                f"anchor.at {anchor.at} is outside the volume: {normal} runs "
+                f"anchor.at {anchor.at} is outside the volume: {AXIS_NAMES[axis]} runs "
                 f"0..{output_shape[axis] - 1}."
             )
         values = _read_fractions(anchor.image, num_phases).mul(2).sub(1)
-        plane_axes = [other for other in range(3) if other != axis]
-        plane_shape = tuple(output_shape[other] for other in plane_axes)
+        plane_shape = tuple(output_shape[other] for other in _plane_axes(axis))
         row, col = _locate_image(anchor, values.shape[-2:], plane_shape)
         placed.append(
-            _PlacedAnchor(values, axis, anchor.at + margin, row + margin, col + margin)
+            PlacedAnchor(values, axis, anchor.at + margin, row + margin, col + margin)
         )
     return placed
 
 
 def encode_anchors(placed, shape, device=None, *, check=False):
-    """The anchor values [1, K, *shape] and which voxels they cover."""
+    """The anchor values [1, K, *shape] and which voxels they cover [1, 1, *shape];
+    check raises where two anchors disagree."""
     num_phases = placed[0].values.shape[0]
     image = torch.zeros((1, num_phases, *shape), device=device)
     mask = torch.zeros((1, 1, *shape), device=device, dtype=torch.bool)
@@ -78,11 +100,16 @@ def encode_anchors(placed, shape, device=None, *, check=False):
         values = anchor.values.to(device)[None]
         if check:
             difference = (current - values).abs().amax(1, keepdim=True)
-            if bool((covered & (difference > CONFLICT_TOLERANCE)).any()):
+            if bool((covered & (difference > TOLERANCE)).any()):
                 raise ValueError("anchor planes contain conflicting intersections.")
         current.copy_(torch.where(covered, current, values))
         covered.fill_(True)
     return image, mask
+
+
+def _plane_axes(axis):
+    """The two volume axes of the plane normal to axis: rows, then columns."""
+    return tuple(other for other in AXES if other != axis)
 
 
 def _read_fractions(image, num_phases):
@@ -99,7 +126,7 @@ def _read_fractions(image, num_phases):
         torch.isfinite(image).all()
         & (image >= 0).all()
         & (image <= 1).all()
-        & ((image.sum(0) - 1).abs() < 1e-5).all()
+        & ((image.sum(0) - 1).abs() < TOLERANCE).all()
     )
     if not is_valid:
         raise ValueError(
@@ -109,6 +136,7 @@ def _read_fractions(image, num_phases):
 
 
 def _locate_image(anchor, image_shape, plane_shape):
+    """The anchor image's top-left (row, column) in its plane."""
     height, width = image_shape
     if height > plane_shape[0] or width > plane_shape[1]:
         raise ValueError(
@@ -122,36 +150,6 @@ def _locate_image(anchor, image_shape, plane_shape):
     if len(position) != 2 or any(type(value) is not int for value in position):
         raise ValueError("anchor.position must contain two integer coordinates.")
     row, col = position
-    if (
-        row < 0
-        or col < 0
-        or row + height > plane_shape[0]
-        or col + width > plane_shape[1]
-    ):
+    if not (0 <= row <= plane_shape[0] - height and 0 <= col <= plane_shape[1] - width):
         raise ValueError("anchor.position places the image outside the plane.")
     return row, col
-
-
-def crop_to_tile(anchor, tile):
-    """The part of a placed anchor inside tile, in tile coordinates, or None."""
-    across = tile.source[anchor.axis]
-    if not across.start <= anchor.index < across.stop:
-        return None
-    rows, cols = (tile.source[axis] for axis in anchor.plane_axes)
-    height, width = anchor.values.shape[-2:]
-    top, left = max(anchor.row, rows.start), max(anchor.col, cols.start)
-    bottom = min(anchor.row + height, rows.stop)
-    right = min(anchor.col + width, cols.stop)
-    if top >= bottom or left >= right:
-        return None
-    return _PlacedAnchor(
-        anchor.values[
-            :,
-            top - anchor.row : bottom - anchor.row,
-            left - anchor.col : right - anchor.col,
-        ],
-        anchor.axis,
-        anchor.index - across.start,
-        top - rows.start,
-        left - cols.start,
-    )

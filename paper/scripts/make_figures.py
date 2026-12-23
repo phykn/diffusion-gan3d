@@ -3,45 +3,44 @@ import json
 import sys
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from matplotlib.colors import ListedColormap, to_rgb
+from matplotlib.colors import to_rgba_array
 from PIL import Image, ImageDraw
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from paper.scripts.anchors import DISTANCES
 from paper.scripts.common import (
     cache_dir,
-    first_image,
     load_config,
     read_metrics,
     real_crops,
+    training_image,
 )
-from paper.scripts.evaluate_anode import lr_grid, real_volume_paths
-from paper.scripts.evaluate_lr import DISTANCES
+from paper.scripts.drawing import (
+    ANODE_COLORS,
+    INK,
+    PHASE_COLORS,
+    SERIES,
+    STYLE,
+    draw_volume,
+    fill_band,
+    label_panel,
+    save,
+    show,
+)
+from paper.scripts.evaluate_anode import real_volume_paths, to_lr_grid
 from paper.scripts.evaluate_sr import upsample_linear, upsample_nearest
+from src.axes import PLANES
 from src.config.io import resolve_path
-from src.stats.sections import label_sections
 from src.storage import load_volume
 
-PHASE_RGB = [to_rgb(color) for color in ("#000000", "#9E9E9E")]
-# Pore, graphite, silicon; the third phase light, as in the simulated slices.
-ANODE_RGB = [*PHASE_RGB, to_rgb("#F2F2F2")]
 ROI_COLOR = "#F97316"
 # (left, top) of the example crops drawn on the training image, beside the
 # external anchor crop.
 ROI_POSITIONS = ((18, 16), (536, 24))
-# Categorical slots 1-3 of the validated default palette, in fixed order.
-SERIES = ("#2a78d6", "#eb6834", "#1baf7a")
-MUTED = "#6b7280"
-INK = "#1f2937"
-CMAP = ListedColormap(PHASE_RGB)
-ANODE_CMAP = ListedColormap(ANODE_RGB)
 # Moving-average window of the critic logits, in logged steps.
 LOGIT_WINDOW = 200
 
@@ -61,259 +60,243 @@ def main(argv=None):
         "--out", type=Path, required=True, help="Folder for the PNG figures."
     )
     args = parser.parse_args(argv)
-    render_figures(args.results, args.out)
-
-
-def render_figures(root, out):
-    out.mkdir(parents=True, exist_ok=True)
-
-    results = read_results(root, "lr")
-    run = resolve_path(results["run"])
-    step = results["step"]
-    config = load_config(run / "train.yaml")
-    plt.rcParams.update(
-        {
-            "font.size": 10,
-            "axes.edgecolor": "#9ca3af",
-            "axes.labelcolor": INK,
-            "xtick.color": MUTED,
-            "ytick.color": MUTED,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-        }
-    )
-    cache = cache_dir(root, run)
-    volumes = torch.load(cache / f"step{step}.pt", weights_only=True)
-    external = torch.load(cache / "anchor-external.pt", weights_only=True)
-    render_training_image(config, external["crop"], out)
-    render_volume(volumes[0].numpy(), out / "02-generated-volume.png")
-    render_sections(volumes[0], config, out)
-    render_training(results, run, config.train.burn_in_steps, out)
-    render_anchor(results, external, out)
-    render_sr(read_results(root, "sr"), root, out)
-    render_anode(read_results(root, "anode"), root, out)
+    args.out.mkdir(parents=True, exist_ok=True)
+    plt.rcParams.update(STYLE)
+    render_lr(args.results, args.out)
+    render_sr(args.results, args.out)
+    render_anode(args.results, args.out)
 
 
 def read_results(root, stage):
-    return json.loads((root / f"{stage}-results.json").read_text(encoding="utf-8"))
+    """A stage's results, its run and the folder of its cached volumes."""
+    results = json.loads((root / f"{stage}-results.json").read_text(encoding="utf-8"))
+    run = resolve_path(results["run"])
+    return results, run, cache_dir(root, run)
 
 
-def render_training_image(config, external_crop, out):
-    labels = first_image(config)[1]
-    rgb = np.rint(255 * np.asarray(PHASE_RGB)[labels]).astype(np.uint8)
-    image = Image.fromarray(rgb, mode="RGB")
+# LR ----------------------------------------------------------------------
+
+
+def render_lr(root, out):
+    results, run, cache = read_results(root, "lr")
+    config = load_config(run)
+    volumes = torch.load(cache / f"step{results['step']}.pt", weights_only=True)
+    external = torch.load(cache / "anchor-external.pt", weights_only=True)
+    render_training_image(config, external["crop"], out / "01-training-data.png")
+    render_volume(volumes[0], out / "02-generated-volume.png")
+    render_sections(
+        real_crops(config, config.data.lr_size),
+        {"Generated": volumes[0]},
+        5.8,
+        out / "03-generated-slices.png",
+    )
+    noise = results["real"]["half_split_errors"]
+    components = {
+        label: [row[key] / max(noise[key], 1e-6) for row in results["evaluation"]]
+        for key, label in (
+            ("two_point_mae", "Two-point"),
+            ("chord_tv", "Chord"),
+            ("cluster_error", "Cluster"),
+        )
+    }
+    render_training(
+        results["evaluation"],
+        (components, "(b) Components / real split error", None),
+        read_metrics(run),
+        config.train.burn_in_steps,
+        2000,
+        out / "lr-training.png",
+    )
+    render_anchor(results["anchor"], external, out / "lr-anchor.png")
+
+
+def render_training_image(config, external_crop, path):
+    """The training image with the example crops and the external anchor."""
+    palette = np.rint(255 * to_rgba_array(PHASE_COLORS)[:, :3]).astype(np.uint8)
+    image = Image.fromarray(palette[training_image(config)])
     draw = ImageDraw.Draw(image)
     size = config.data.sr_size
     for left, top in (ROI_POSITIONS[0], external_crop, ROI_POSITIONS[1]):
         draw.rectangle(
             (left, top, left + size - 1, top + size - 1), outline=ROI_COLOR, width=4
         )
-    path = out / "01-training-data.png"
     image.save(path)
     print(f"Figure: {path}")
 
 
+def render_anchor(anchor, external, path):
+    figure = plt.figure(figsize=(12, 5.6))
+    grid = figure.add_gridspec(2, 6, height_ratios=(0.62, 1), hspace=0.3, wspace=0.45)
+    top_panels = [figure.add_subplot(grid[0, column]) for column in range(6)]
+    show_anchor_example(top_panels, external)
+    plot_agreement(figure.add_subplot(grid[1, 0:3]), anchor["internal"])
+    size = external["plane"].shape[0]
+    plot_coverage(figure.add_subplot(grid[1, 3:6]), anchor["coverage"], size)
+    save(figure, path)
+
+
+def show_anchor_example(panels, external):
+    """The external anchor inside a volume and the sections beyond it."""
+    row = next(r for r in external["rows"] if r["seed"] == 0 and r["index"] != 0)
+    index, anchored = row["index"], row["anchored"]
+    sections = [
+        ("(a) Supplied section", external["plane"]),
+        ("(b) DPS, d = 0", anchored[index]),
+        ("(c) Same noise, no anchor", row["baseline"][index]),
+    ]
+    for distance in (2, 8, 24):
+        # Small volumes leave out the far sections.
+        if index + distance < len(anchored):
+            sections.append((f"DPS, d = {distance}", anchored[index + distance]))
+    for panel, (title, section) in zip(panels, sections):
+        show(panel, section, title)
+    for panel in panels[len(sections) :]:
+        panel.remove()
+
+
+def plot_agreement(panel, rows):
+    """Agreement with the reference volume by distance from an internal anchor."""
+    distances = [d for d in DISTANCES if all(str(d) in r["reference"] for r in rows)]
+    for color, (key, label) in zip(
+        SERIES, (("anchored", "DPS"), ("baseline", "Same-noise baseline"))
+    ):
+        values = np.asarray(
+            [[row["reference"][str(d)][key] for d in distances] for row in rows]
+        )
+        mean, std = values.mean(0), values.std(0, ddof=1)
+        panel.plot(
+            distances, 100 * mean, color=color, lw=2, marker="o", ms=4, label=label
+        )
+        fill_band(panel, distances, 100 * (mean - std), 100 * (mean + std), color)
+    label_panel(
+        panel,
+        "(d) Internal anchors: agreement vs distance",
+        "Distance from anchored plane (voxels)",
+        "Agreement with reference (%)",
+        legend=True,
+    )
+
+
+def plot_coverage(panel, rows, size):
+    """Agreement with the reference volume by the number of its planes given."""
+    counts = sorted({row["count"] for row in rows})
+    for color, (key, label) in zip(
+        SERIES, (("whole", "All planes"), ("free_planes", "Unanchored planes only"))
+    ):
+        groups = [
+            [row[key] for row in rows if row["count"] == count and row[key] is not None]
+            for count in counts
+        ]
+        # With every plane anchored, no free plane is left.
+        positions = [position for position, group in enumerate(groups) if group]
+        means = [100 * np.mean(groups[position]) for position in positions]
+        panel.plot(positions, means, color=color, lw=2, marker="o", ms=4, label=label)
+    panel.set_xticks(range(len(counts)), [str(count) for count in counts])
+    label_panel(
+        panel,
+        "(e) Controlled recovery",
+        f"Nested axis-0 anchor planes (of {size})",
+        "Agreement with reference (%)",
+        legend=True,
+    )
+
+
+# SR ----------------------------------------------------------------------
+
+
+def render_sr(root, out):
+    results, run, cache = read_results(root, "sr")
+    config = load_config(run)
+    low = torch.load(cache / "lr.pt", weights_only=True)[0]
+    high = torch.load(cache / f"step{results['step']}.pt", weights_only=True)[0]
+    render_training(
+        results["evaluation"],
+        (
+            {"LR MSE": [row["lr_mse"] for row in results["evaluation"]]},
+            "(b) Mismatch with LR input",
+            "Downsampled HR vs LR MSE",
+        ),
+        read_metrics(run),
+        config.train.burn_in_steps,
+        1000,
+        out / "sr-training.png",
+    )
+    scale = config.data.scale
+    render_sections(
+        real_crops(config, config.data.sr_size),
+        {
+            "LR, nearest": upsample_nearest(low, scale),
+            "LR, trilinear": upsample_linear(low, scale),
+            "SR": high,
+        },
+        11.4,
+        out / "sr-sections.png",
+    )
+    render_volume(high, out / "sr-volume.png")
+
+
+# Both stages -------------------------------------------------------------
+
+
 def render_volume(volume, path):
     figure = plt.figure(figsize=(8, 7), facecolor="#f8fafc")
-    panel = figure.add_subplot(111, projection="3d")
-    draw_volume(panel, volume, PHASE_RGB)
+    panel = figure.add_subplot(projection="3d")
+    draw_volume(panel, volume.numpy(), PHASE_COLORS)
     figure.subplots_adjust(left=0, right=1, bottom=0, top=1)
     save(figure, path, pad=0.03)
 
 
-def draw_volume(
-    panel,
-    volume,
-    colors,
-):
-    rgba = np.asarray([(*color, 1.0) for color in colors])
-    last = tuple(size - 1 for size in volume.shape)
-    center = tuple(size // 2 for size in volume.shape)
-
-    faces = (
-        # (axis, index, first, second, light); first the complete outer faces
-        # away from the removed camera-facing octant,
-        (0, 0, (0, last[1]), (0, last[2]), 0.88),
-        (1, last[1], (0, last[0]), (0, last[2]), 0.82),
-        (2, 0, (0, last[0]), (0, last[1]), 0.75),
-        # then the camera-facing outer faces split around the missing 1/8 corner,
-        (0, last[0], (0, last[1]), (0, center[2]), 0.88),
-        (0, last[0], (center[1], last[1]), (center[2], last[2]), 0.88),
-        (1, 0, (0, last[0]), (0, center[2]), 0.78),
-        (1, 0, (0, center[0]), (center[2], last[2]), 0.78),
-        (2, last[2], (0, center[0]), (0, last[1]), 1.08),
-        (2, last[2], (center[0], last[0]), (center[1], last[1]), 1.08),
-        # and the three internal faces exposed by removing x-high/y-low/z-high.
-        (0, center[0], (0, center[1]), (center[2], last[2]), 0.58),
-        (1, center[1], (center[0], last[0]), (center[2], last[2]), 0.66),
-        (2, center[2], (center[0], last[0]), (0, center[1]), 0.68),
-    )
-    for face in faces:
-        plot_face(panel, volume, rgba, *face)
-
-    extent = np.asarray(last, dtype=float)
-    draw_box(panel, extent)
-    panel.set_xlim(0, extent[0])
-    panel.set_ylim(0, extent[1])
-    panel.set_zlim(0, extent[2])
-    panel.set_box_aspect(extent)
-    panel.view_init(elev=23, azim=-48)
-    panel.set_proj_type("persp", focal_length=1.8)
-    panel.set_axis_off()
-
-
-def plot_face(
-    panel,
-    volume,
-    rgba,
-    axis,
-    index,
-    first,
-    second,
-    light,
-):
-    other_axes = tuple(value for value in range(3) if value != axis)
-    first_cells = np.arange(first[0], first[1])
-    second_cells = np.arange(second[0], second[1])
-    first_grid, second_grid = np.meshgrid(
-        np.arange(first[0], first[1] + 1, dtype=float),
-        np.arange(second[0], second[1] + 1, dtype=float),
-        indexing="ij",
-    )
-    coordinates = [None, None, None]
-    coordinates[axis] = np.full_like(first_grid, index)
-    coordinates[other_axes[0]] = first_grid
-    coordinates[other_axes[1]] = second_grid
-    phase_slice = np.take(volume, index, axis=axis)
-    phases = phase_slice[np.ix_(first_cells, second_cells)]
-    facecolors = rgba[phases].copy()
-    if light < 1.0:
-        facecolors[..., :3] *= light
-    elif light > 1.0:
-        facecolors[..., :3] = 1.0 - (1.0 - facecolors[..., :3]) / light
-    panel.plot_surface(
-        *coordinates,
-        facecolors=facecolors,
-        rstride=1,
-        cstride=1,
-        shade=False,
-        linewidth=0,
-        antialiased=False,
-    )
-
-
-def draw_box(panel, size):
-    for axis in range(3):
-        others = tuple(value for value in range(3) if value != axis)
-        for first in (0.0, size[others[0]]):
-            for second in (0.0, size[others[1]]):
-                start = np.zeros(3)
-                end = np.zeros(3)
-                start[list(others)] = (first, second)
-                end[list(others)] = (first, second)
-                end[axis] = size[axis]
-                panel.plot(
-                    (start[0], end[0]),
-                    (start[1], end[1]),
-                    (start[2], end[2]),
-                    color="#64748b",
-                    linewidth=0.65,
-                    alpha=0.32,
-                )
-
-
-def show(panel, image, title=None, cmap=CMAP):
-    panel.imshow(
-        np.asarray(image),
-        cmap=cmap,
-        vmin=-0.5,
-        vmax=cmap.N - 0.5,
-        interpolation="nearest",
-    )
-    if title:
-        panel.set_title(title, fontsize=10, color=INK, pad=5)
-    panel.set_xticks([])
-    panel.set_yticks([])
-    for spine in panel.spines.values():
-        spine.set_visible(False)
-
-
-def render_sections(volume, config, out):
-    labels = label_sections(real_crops(config, config.data.lr_size)).argmax(1)
-    center = volume.shape[0] // 2
-    figure, panels = plt.subplots(2, 3, figsize=(8.4, 5.8))
-    for column, index in enumerate((0, 1, 2)):
-        show(panels[0, column], labels[index], f"Real crop {index + 1}")
-    for column, (name, section) in enumerate(
-        zip(
-            ("xy", "xz", "yz"),
-            (volume[center], volume[:, center], volume[:, :, center]),
-        )
-    ):
-        show(panels[1, column], section, f"Generated {name}")
+def render_sections(crops, volumes, height, path):
+    """Three real crops above the center sections of each named volume."""
+    figure, panels = plt.subplots(len(volumes) + 1, 3, figsize=(8.4, height))
+    for column, crop in enumerate(crops[:3].argmax(1)):
+        show(panels[0, column], crop, f"Real crop {column + 1}")
+    for row, (name, volume) in enumerate(volumes.items(), 1):
+        for axis, plane in enumerate(PLANES):
+            section = volume.select(axis, volume.shape[axis] // 2)
+            show(panels[row, axis], section, f"{name} {plane}")
     figure.tight_layout(pad=0.6, h_pad=1.0)
-    save(figure, out / "03-generated-slices.png")
+    save(figure, path)
 
 
-def render_training(results, run, burn_in, out):
-    steps = results["evaluation"]
-    x = [row["step"] for row in steps]
-    real = results["real"]["half_split_errors"]
-    rows = read_metrics(run / "tensorboard")
+def render_training(evaluation, middle, metrics, burn_in, tick, path):
+    """The structure score, a panel of the stage's own (series by label, title,
+    ylabel) and the critic logits over the steps, burn-in shaded."""
+    steps = [row["step"] for row in evaluation]
+    structure = {"Structure": [row["structure"] for row in evaluation]}
+    first = (structure, "(a) Structure score", "Mean error / real split error")
     figure, panels = plt.subplots(1, 3, figsize=(12, 3.5))
-
-    panel = panels[0]
-    panel.plot(x, [row["structure"] for row in steps], color=SERIES[0], lw=2)
-    mark_schedule(panel, burn_in)
-    panel.set_title("(a) Structure score", loc="left", color=INK)
-    panel.set_xlabel("Step")
-    panel.set_ylabel("Mean error / real split error")
-
-    panel = panels[1]
-    names = (
-        ("two_point_mae", "Two-point"),
-        ("chord_tv", "Chord"),
-        ("cluster_error", "Cluster"),
-    )
-    for color, (key, label) in zip(SERIES, names):
-        values = np.asarray([row[key] for row in steps]) / max(real[key], 1e-6)
-        panel.plot(x, values, color=color, lw=2, label=label)
-    mark_schedule(panel, burn_in)
-    panel.legend(frameon=False, fontsize=9, labelcolor=INK)
-    panel.set_title("(b) Components / real split error", loc="left", color=INK)
-    panel.set_xlabel("Step")
-
-    plot_training_logits(panels[2], rows, burn_in, x[-1], 2000)
+    for panel, (series, title, ylabel) in zip(panels, (first, middle)):
+        for color, (label, values) in zip(SERIES, series.items()):
+            panel.plot(steps, values, color=color, lw=2, label=label)
+        label_panel(panel, title, "Step", ylabel, legend=len(series) > 1)
+    plot_logits(panels[2], metrics)
+    label_panel(panels[2], "(c) Mean critic logit", "Step")
+    panels[2].set_xlim(0, steps[-1] * 1.22)
+    panels[2].set_xticks(range(0, steps[-1] + 1, tick))
+    for panel in panels:
+        panel.axvspan(0, burn_in, color="#e5e7eb", alpha=0.6, lw=0)
     figure.tight_layout(w_pad=1.5)
-    save(figure, out / "lr-training.png")
+    save(figure, path)
 
 
-def plot_training_logits(panel, rows, burn_in, last_step, tick):
-    plot_logits(panel, rows)
-    mark_schedule(panel, burn_in)
-    panel.set_title("(c) Mean critic logit", loc="left", color=INK)
-    panel.set_xlabel("Step")
-    panel.set_xlim(0, last_step * 1.22)
-    panel.set_xticks(range(0, last_step + 1, tick))
-
-
-def plot_logits(panel, rows):
+def plot_logits(panel, metrics):
     """Mean critic logit of real and generated pairs over the three planes."""
-    names = {tag for row in rows for tag in row if tag.startswith("score/")}
+    names = {tag for row in metrics for tag in row if tag.startswith("score/")}
     for color, (kind, label) in zip(SERIES, (("real", "Real"), ("fake", "Generated"))):
         tags = sorted(tag for tag in names if tag.endswith(f"/{kind}"))
         points = [
-            (row["step"], np.mean([row[t] for t in tags]))
-            for row in rows
-            if all(row.get(t) is not None for t in tags)
+            (row["step"], np.mean([row[tag] for tag in tags]))
+            for row in metrics
+            if all(row.get(tag) is not None for tag in tags)
         ]
-        s, v = np.asarray(points).T
-        window = min(LOGIT_WINDOW, len(v))
-        smooth = np.convolve(v, np.ones(window) / window, mode="valid")
-        panel.plot(s[len(s) - len(smooth) :], smooth, color=color, lw=2)
+        steps, values = np.asarray(points).T
+        window = min(LOGIT_WINDOW, len(values))
+        smooth = np.convolve(values, np.ones(window) / window, mode="valid")
+        panel.plot(steps[len(steps) - len(smooth) :], smooth, color=color, lw=2)
         panel.annotate(
             label,
-            (s[-1], smooth[-1]),
+            (steps[-1], smooth[-1]),
             xytext=(4, 0),
             textcoords="offset points",
             color=INK,
@@ -322,259 +305,83 @@ def plot_logits(panel, rows):
         )
 
 
-def mark_schedule(panel, burn_in):
-    panel.axvspan(0, burn_in, color="#e5e7eb", alpha=0.6, lw=0)
-    panel.grid(axis="y", color="#e5e7eb", lw=0.8)
+# Anode -------------------------------------------------------------------
 
 
-def render_anchor(results, external, out):
-    anchor = results["anchor"]
-    plane = external["plane"]
-    size = plane.shape[0]
-    row = next(r for r in external["rows"] if r["seed"] == 0 and r["index"] != 0)
-    index = row["index"]
-    figure = plt.figure(figsize=(12, 5.6))
-    grid = figure.add_gridspec(2, 6, height_ratios=(0.62, 1), hspace=0.3, wspace=0.45)
-    show(figure.add_subplot(grid[0, 0]), plane, "(a) Supplied section")
-    show(figure.add_subplot(grid[0, 1]), row["anchored"][index], "(b) DPS, d = 0")
-    show(
-        figure.add_subplot(grid[0, 2]),
-        row["baseline"][index],
-        "(c) Same noise, no anchor",
-    )
-    # Small volumes leave out the far sections.
-    far = [d for d in (2, 8, 24) if index + d < size]
-    for column, d in zip((3, 4, 5), far):
-        show(
-            figure.add_subplot(grid[0, column]),
-            row["anchored"][index + d],
-            f"DPS, d = {d}",
-        )
-
-    panel = figure.add_subplot(grid[1, 0:3])
-    internal = anchor["internal"]
-    distances = [
-        d for d in DISTANCES if all(str(d) in r["reference"] for r in internal)
-    ]
-    for color, (key, label) in zip(
-        SERIES, (("anchored", "DPS"), ("baseline", "Same-noise baseline"))
-    ):
-        values = np.asarray(
-            [[r["reference"][str(d)][key] for d in distances] for r in internal]
-        )
-        mean, std = values.mean(0), values.std(0, ddof=1)
-        panel.plot(
-            distances, 100 * mean, color=color, lw=2, marker="o", ms=4, label=label
-        )
-        panel.fill_between(
-            distances,
-            100 * (mean - std),
-            100 * (mean + std),
-            color=color,
-            alpha=0.15,
-            lw=0,
-        )
-    panel.legend(frameon=False, fontsize=9, labelcolor=INK)
-    panel.set_xlabel("Distance from anchored plane (voxels)")
-    panel.set_ylabel("Agreement with reference (%)")
-    panel.set_title(
-        "(d) Internal anchors: agreement vs distance", loc="left", color=INK
-    )
-    panel.grid(axis="y", color="#e5e7eb", lw=0.8)
-
-    panel = figure.add_subplot(grid[1, 3:6])
-    counts = sorted({r["count"] for r in anchor["coverage"]})
-    whole = np.asarray(
-        [[r["whole"] for r in anchor["coverage"] if r["count"] == c] for c in counts]
-    )
-    free = [
-        [
-            r["free_planes"]
-            for r in anchor["coverage"]
-            if r["count"] == c and r["free_planes"] is not None
-        ]
-        for c in counts
-    ]
-    positions = np.arange(len(counts))
-    panel.plot(
-        positions,
-        100 * whole.mean(1),
-        color=SERIES[0],
-        lw=2,
-        marker="o",
-        ms=4,
-        label="All planes",
-    )
-    keep = [i for i, values in enumerate(free) if values]
-    panel.plot(
-        positions[keep],
-        [100 * np.mean(free[i]) for i in keep],
-        color=SERIES[1],
-        lw=2,
-        marker="o",
-        ms=4,
-        label="Unanchored planes only",
-    )
-    panel.legend(frameon=False, fontsize=9, labelcolor=INK)
-    panel.set_xticks(positions, [str(c) for c in counts])
-    panel.set_xlabel(f"Nested axis-0 anchor planes (of {size})")
-    panel.set_ylabel("Agreement with reference (%)")
-    panel.set_title("(e) Controlled recovery", loc="left", color=INK)
-    panel.grid(axis="y", color="#e5e7eb", lw=0.8)
-    save(figure, out / "lr-anchor.png")
-
-
-def render_sr(results, root, out):
-    run = resolve_path(results["run"])
-    config = load_config(run / "train.yaml")
-    cache = cache_dir(root, run)
-    low = torch.load(cache / "lr.pt", weights_only=True)
-    high = torch.load(cache / f"step{results['step']}.pt", weights_only=True)
-    render_sr_training(results, run, config.train.burn_in_steps, out)
-    render_sr_sections(low[0], high[0], config, out)
-    render_volume(high[0].numpy(), out / "sr-volume.png")
-
-
-def render_sr_training(results, run, burn_in, out):
-    steps = results["evaluation"]
-    x = [row["step"] for row in steps]
-    figure, panels = plt.subplots(1, 3, figsize=(12, 3.5))
-    for panel, key, title, label in (
-        (
-            panels[0],
-            "structure",
-            "(a) Structure score",
-            "Mean error / real split error",
-        ),
-        (panels[1], "lr_mse", "(b) Mismatch with LR input", "Downsampled HR vs LR MSE"),
-    ):
-        panel.plot(x, [row[key] for row in steps], color=SERIES[0], lw=2)
-        mark_schedule(panel, burn_in)
-        panel.set_title(title, loc="left", color=INK)
-        panel.set_xlabel("Step")
-        panel.set_ylabel(label)
-    plot_training_logits(
-        panels[2], read_metrics(run / "tensorboard"), burn_in, x[-1], 1000
-    )
-    figure.tight_layout(w_pad=1.5)
-    save(figure, out / "sr-training.png")
-
-
-def render_sr_sections(low, high, config, out):
-    labels = label_sections(real_crops(config, config.data.sr_size)).argmax(1)
-    scale = config.data.scale
-    volumes = (
-        ("LR, nearest", upsample_nearest(low, scale)),
-        ("LR, trilinear", upsample_linear(low, scale)),
-        ("SR", high),
-    )
-    center = high.shape[0] // 2
-    figure, panels = plt.subplots(4, 3, figsize=(8.4, 11.4))
-    for column in range(3):
-        show(panels[0, column], labels[column], f"Real crop {column + 1}")
-    for row, (name, volume) in enumerate(volumes, 1):
-        for column, (plane, section) in enumerate(
-            zip(
-                ("xy", "xz", "yz"),
-                (volume[center], volume[:, center], volume[:, :, center]),
-            )
-        ):
-            show(panels[row, column], section, f"{name} {plane}")
-    figure.tight_layout(pad=0.6, h_pad=1.0)
-    save(figure, out / "sr-sections.png")
-
-
-def render_anode(results, root, out):
-    run = resolve_path(results["run"])
-    config = load_config(resolve_path(results["lr_run"]) / "train.yaml")
-    cache = cache_dir(root, run)
+def render_anode(root, out):
+    results, _, cache = read_results(root, "anode")
+    data = load_config(resolve_path(results["lr_run"])).data
     probs = torch.load(cache / "lr.pt", weights_only=True)
-    high = torch.load(cache / "hr.pt", weights_only=True)
-    real = [load_volume(p).to(torch.uint8) for p in real_volume_paths(config.data)]
-    scale = results["source_pixels_per_lr_voxel"]
-    low = probs[0].argmax(0).to(torch.uint8)
-    phases = config.data.num_phases
-    render_anode_profile(results, scale, out)
-    real_low = lr_grid(real[0], scale, phases)
-    render_anode_sections(real[0], real_low, low, high[0], scale, out)
-    render_anode_volume(real[0].numpy(), high[0].numpy(), out)
+    high = torch.load(cache / "hr.pt", weights_only=True)[0]
+    real = load_volume(real_volume_paths(data)[0]).to(torch.uint8)
+    render_anode_profile(results, out / "anode-profile.png")
+    render_anode_sections(
+        {
+            "Real": (real, 1),
+            "Real, LR grid": (
+                to_lr_grid(real, data.scale, data.num_phases),
+                data.scale,
+            ),
+            "LR": (probs[0].argmax(0), data.scale),
+            "SR": (high, 1),
+        },
+        out / "anode-sections.png",
+    )
+    render_anode_volumes({"Real": real, "Generated": high}, out / "anode-volume.png")
 
 
-def render_anode_profile(results, scale, out):
-    names = ("Pore", "Graphite", "Silicon")
-    figure, panels = plt.subplots(1, 3, figsize=(12, 3.4), sharex=True)
+def render_anode_profile(results, path):
     lr, sr = results["lr"]["profile"], results["sr"]["profile"]
+    scale = results["source_pixels_per_lr_voxel"]
     series = (
         ("Real", sr["real"], None, 1, INK),
         ("LR", lr["generated"], lr["generated_std"], scale, SERIES[0]),
         ("SR", sr["generated"], sr["generated_std"], 1, SERIES[1]),
     )
-    for phase, panel in enumerate(panels):
-        for label, mean, std, spacing, color in series:
-            mean = np.asarray(mean[phase])
+    figure, panels = plt.subplots(1, 3, figsize=(12, 3.4), sharex=True)
+    names = ("(a) Pore", "(b) Graphite", "(c) Silicon")
+    for phase, (panel, name) in enumerate(zip(panels, names, strict=True)):
+        for label, means, stds, spacing, color in series:
+            mean = np.asarray(means[phase])
             depth = (np.arange(len(mean)) + 0.5) * spacing
             panel.plot(depth, mean, color=color, lw=1.8, label=label)
-            if std is not None:
-                std = np.asarray(std[phase])
-                panel.fill_between(
-                    depth, mean - std, mean + std, color=color, alpha=0.15, lw=0
-                )
-        panel.set_title(f"({'abc'[phase]}) {names[phase]}", loc="left", color=INK)
-        panel.set_xlabel("Depth z (source pixels)")
-        panel.grid(axis="y", color="#e5e7eb", lw=0.8)
-    panels[0].set_ylabel("Fraction of the xy section")
-    panels[0].legend(frameon=False, fontsize=9, labelcolor=INK)
+            if stds is not None:
+                std = np.asarray(stds[phase])
+                fill_band(panel, depth, mean - std, mean + std, color)
+        first = phase == 0
+        ylabel = "Fraction of the xy section" if first else None
+        label_panel(panel, name, "Depth z (source pixels)", ylabel, legend=first)
     figure.tight_layout(w_pad=1.5)
-    save(figure, out / "anode-profile.png")
+    save(figure, path)
 
 
-def render_anode_sections(real, real_low, low, high, scale, out):
-    """Real, LR and SR sections: xy near both faces, and the two side planes."""
-    rows = (
-        ("Real", real, 1),
-        ("Real, LR grid", real_low, scale),
-        ("LR", low, scale),
-        ("SR", high, 1),
-    )
-    figure, panels = plt.subplots(4, 4, figsize=(11.2, 11.6))
-    for row, (name, volume, step) in enumerate(rows):
-        depth = volume.shape[0]
-        center = volume.shape[1] // 2
-        sections = (
-            (f"xy, z = {depth // 4 * step}", volume[depth // 4]),
-            (f"xy, z = {3 * depth // 4 * step}", volume[3 * depth // 4]),
-            ("xz", volume[:, center]),
-            ("yz", volume[:, :, center]),
-        )
-        for column, (title, section) in enumerate(sections):
-            panel = panels[row, column]
-            show(panel, section, f"{name}, {title}", cmap=ANODE_CMAP)
+def render_anode_sections(volumes, path):
+    """xy sections near both faces and the two side planes; volumes maps a name
+    to the volume and its source pixels per voxel."""
+    figure, panels = plt.subplots(len(volumes), 4, figsize=(11.2, 11.6))
+    for row, (name, (volume, spacing)) in zip(panels, volumes.items(), strict=True):
+        depth, center = volume.shape[0], volume.shape[1] // 2
+        sections = {
+            f"xy, z = {z * spacing}": volume[z] for z in (depth // 4, 3 * depth // 4)
+        }
+        sections |= {"xz": volume[:, center], "yz": volume[:, :, center]}
+        for panel, (title, section) in zip(row, sections.items(), strict=True):
+            show(panel, section, f"{name}, {title}", ANODE_COLORS)
     figure.tight_layout(pad=0.6, h_pad=1.0)
-    save(figure, out / "anode-sections.png")
+    save(figure, path)
 
 
-def render_anode_volume(real, high, out):
-    """Real and SR volumes with depth z drawn upward and one octant removed."""
+def render_anode_volumes(volumes, path):
+    """Two volumes side by side with depth z drawn upward."""
     figure = plt.figure(figsize=(12, 6), facecolor="#f8fafc")
-    for column, (title, volume) in enumerate((("Real", real), ("Generated", high))):
+    for column, (title, volume) in enumerate(volumes.items()):
         panel = figure.add_subplot(1, 2, column + 1, projection="3d")
         panel.set_facecolor(figure.get_facecolor())
-        draw_volume(panel, np.ascontiguousarray(volume.transpose(2, 1, 0)), ANODE_RGB)
+        upward = np.ascontiguousarray(volume.numpy().transpose(2, 1, 0))
+        draw_volume(panel, upward, ANODE_COLORS)
         figure.text(0.25 + 0.5 * column, 0.97, title, ha="center", color=INK)
     figure.subplots_adjust(left=0, right=1, bottom=0, top=0.95, wspace=0)
-    save(figure, out / "anode-volume.png", pad=0.03)
-
-
-def save(figure, path, pad=0.05):
-    figure.savefig(
-        path,
-        dpi=200,
-        bbox_inches="tight",
-        pad_inches=pad,
-        facecolor=figure.get_facecolor(),
-    )
-    plt.close(figure)
-    print(f"Figure: {path}")
+    save(figure, path, pad=0.03)
 
 
 if __name__ == "__main__":

@@ -10,24 +10,22 @@ import math
 
 import torch
 
-from src.data.images import list_side_images
+from src.axes import SIDE_PLANES
+from src.config.schema import DEPTH_FREQUENCIES
+
+# A sine and a cosine per frequency.
+DEPTH_CHANNELS = 2 * DEPTH_FREQUENCIES
 
 
 def measure_extent(planes):
     """The common height of the side images in source pixels, or None."""
-    heights = {image.shape[0] for image in list_side_images(planes)}
+    heights = {
+        image.shape[0]
+        for name, plane in planes.items()
+        if name in SIDE_PLANES
+        for _, image in plane.files()
+    }
     return heights.pop() if len(heights) == 1 else None
-
-
-def check_extent(extent):
-    if (
-        isinstance(extent, bool)
-        or not isinstance(extent, (int, float))
-        or not math.isfinite(extent)
-        or extent <= 0
-    ):
-        raise ValueError("depth_extent must be finite and positive (source pixels).")
-    return float(extent)
 
 
 def voxel_depths(rows, origins, pixels_per_voxel, extents, device):
@@ -40,13 +38,10 @@ def voxel_depths(rows, origins, pixels_per_voxel, extents, device):
     return (2 * depths - 1).clamp(-1.0, 1.0)
 
 
-def encode_depth(depths, frequencies):
-    """sin and cos of pi k (d + 1) / 2, k = 1..frequencies: [B, 2F, rows].
-    The lowest frequency spans the coating once, so no two depths coincide."""
-    k = torch.arange(1, frequencies + 1, device=depths.device, dtype=depths.dtype)
+def encode_depth(depths):
+    """sin and cos of pi k (d + 1) / 2, k = 1..DEPTH_FREQUENCIES, of depths
+    [B, rows]: [B, DEPTH_CHANNELS, rows]. The lowest frequency spans the coating
+    once, so no two depths coincide."""
+    k = torch.arange(1, DEPTH_FREQUENCIES + 1, device=depths.device, dtype=depths.dtype)
     angles = (0.5 * math.pi) * (depths[:, None] + 1) * k[:, None]
     return torch.cat((angles.sin(), angles.cos()), 1)
-
-
-def depth_channels(frequencies):
-    return 2 * frequencies

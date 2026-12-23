@@ -1,3 +1,6 @@
+"""How a generated volume continues from its anchor planes, measured between
+neighbouring slices along the anchor axis."""
+
 from dataclasses import dataclass
 
 import torch
@@ -5,102 +8,89 @@ import torch
 
 @dataclass(frozen=True)
 class BoundaryQuality:
-    anchor_change: float | None
-    ordinary_change: float | None
+    """Share of voxels that change next to the anchor planes and elsewhere."""
+
+    anchor_change: float
+    ordinary_change: float
     change_ratio: float | None
 
 
 @dataclass(frozen=True)
 class SliceSmoothness:
+    """How unevenly the slices change, and one-slice bumps, against a baseline
+    without anchors. A ratio is None where the baseline is zero."""
+
     p95_ratio: float | None
     max_ratio: float | None
-    reversal_rate: float | None
-    baseline_reversal_rate: float | None
+    reversal_rate: float
+    baseline_reversal_rate: float
     reversal_ratio: float | None
     peak_anchor_distance: int | None
 
 
 def measure_boundaries(vol, indices, axis):
     slices = vol.movedim(axis, 0)
-    pair_count = slices.shape[0] - 1
-    boundaries = {
+    pair_count = len(slices) - 1
+    near = {
         pair
         for index in indices
         for pair in (index - 1, index)
         if 0 <= pair < pair_count
     }
-    ordinary = sorted(set(range(pair_count)) - boundaries)
-    if not boundaries or not ordinary:
-        return BoundaryQuality(None, None, None)
-
-    boundary_change = _change(slices, sorted(boundaries))
-    ordinary_change = _change(slices, ordinary)
-    ratio = None if ordinary_change == 0.0 else boundary_change / ordinary_change
-    return BoundaryQuality(boundary_change, ordinary_change, ratio)
+    changes = (slices[1:] != slices[:-1]).float()
+    anchor_change = float(changes[sorted(near)].mean())
+    ordinary_change = float(changes[sorted(set(range(pair_count)) - near)].mean())
+    return BoundaryQuality(
+        anchor_change, ordinary_change, _ratio(anchor_change, ordinary_change)
+    )
 
 
 def measure_distance_divergence(anchored, baseline, indices, axis):
+    """Share of voxels that differ from the baseline by distance to the nearest
+    anchor plane; None at a distance no slice has."""
     if not indices:
         return ()
-    anchored_slices = anchored.movedim(axis, 0)
-    baseline_slices = baseline.movedim(axis, 0)
-    changes = (anchored_slices != baseline_slices).to(torch.float32).mean((1, 2))
-    positions = torch.arange(anchored_slices.shape[0], device=anchored_slices.device)
-    anchors = torch.as_tensor(indices, dtype=torch.long, device=positions.device)
-    distances = (positions[:, None] - anchors[None, :]).abs().amin(dim=1)
-    result = [None] * anchored_slices.shape[0]
+    changes = (anchored != baseline).movedim(axis, 0).float().mean((1, 2))
+    positions = torch.arange(len(changes))
+    distances = (positions[:, None] - torch.tensor(indices)).abs().amin(1)
+    result = [None] * len(changes)
     for distance in distances.unique().tolist():
         result[distance] = float(changes[distances == distance].mean())
     return tuple(result)
 
 
 def measure_slice_smoothness(vol, indices, axis, baseline):
-    if baseline.shape != vol.shape:
-        raise ValueError("baseline must have the same shape as volume.")
-    acceleration = _slice_acceleration(vol, axis)
-    if acceleration.numel() == 0:
-        return SliceSmoothness(None, None, None, None, None, None)
-
-    p95 = float(torch.quantile(acceleration, 0.95))
-    maximum, peak = acceleration.max(dim=0)
-    peak_index = int(peak) + 1
-    peak_distance = (
-        None if not indices else min(abs(peak_index - index) for index in indices)
-    )
-    reversal_rate = _slice_reversal_rate(vol, axis)
-    baseline_acceleration = _slice_acceleration(baseline, axis)
-    baseline_p95 = float(torch.quantile(baseline_acceleration, 0.95))
-    baseline_max = float(baseline_acceleration.max())
-    baseline_reversal_rate = _slice_reversal_rate(baseline, axis)
-    p95_ratio = p95 / baseline_p95 if baseline_p95 > 0.0 else None
-    max_ratio = float(maximum) / baseline_max if baseline_max > 0.0 else None
-    reversal_ratio = (
-        reversal_rate / baseline_reversal_rate if baseline_reversal_rate > 0.0 else None
-    )
+    slices, baseline = vol.movedim(axis, 0), baseline.movedim(axis, 0)
+    acceleration = _acceleration(slices)
+    baseline_acceleration = _acceleration(baseline)
+    peak, position = acceleration.max(0)
+    rate, baseline_rate = _reversal_rate(slices), _reversal_rate(baseline)
     return SliceSmoothness(
-        p95_ratio,
-        max_ratio,
-        reversal_rate,
-        baseline_reversal_rate,
-        reversal_ratio,
-        peak_distance,
+        p95_ratio=_ratio(_p95(acceleration), _p95(baseline_acceleration)),
+        max_ratio=_ratio(float(peak), float(baseline_acceleration.max())),
+        reversal_rate=rate,
+        baseline_reversal_rate=baseline_rate,
+        reversal_ratio=_ratio(rate, baseline_rate),
+        peak_anchor_distance=min(
+            (abs(int(position) + 1 - index) for index in indices), default=None
+        ),
     )
 
 
-def _change(slices, pairs):
-    following = [pair + 1 for pair in pairs]
-    return float((slices[pairs] != slices[following]).to(torch.float32).mean())
+def _acceleration(slices):
+    """How much the share of changed voxels jumps from one slice pair to the next."""
+    return (slices[1:] != slices[:-1]).float().mean((1, 2)).diff().abs()
 
 
-def _slice_acceleration(vol, axis):
-    slices = vol.movedim(axis, 0)
-    change = (slices[1:] != slices[:-1]).to(torch.float32).mean((1, 2))
-    return change.diff().abs()
+def _p95(values):
+    return float(torch.quantile(values, 0.95))
 
 
-def _slice_reversal_rate(vol, axis):
-    slices = vol.movedim(axis, 0)
-    if slices.shape[0] < 3:
-        return 0.0
+def _reversal_rate(slices):
+    """Share of voxels that differ from both neighbours while those agree."""
     reversals = (slices[:-2] == slices[2:]) & (slices[1:-1] != slices[:-2])
-    return float(reversals.to(torch.float32).mean())
+    return float(reversals.float().mean())
+
+
+def _ratio(value, baseline):
+    return value / baseline if baseline > 0 else None

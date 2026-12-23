@@ -9,26 +9,28 @@ from src.data.resize import resize_phases
 
 @dataclass(frozen=True)
 class Crops:
-    images: torch.Tensor
-    depth_origins: torch.Tensor
-    depth_extents: torch.Tensor
+    images: torch.Tensor  # [N, K, p, p] phase fractions
+    depth_origins: torch.Tensor  # [N] source row of each crop's top
+    depth_extents: torch.Tensor  # [N] source image height
 
 
 class CropSampler:
+    """Random sr_size crops of one plane's images on the patch_size grid."""
+
     def __init__(self, plane, sr_size, patch_size, num_phases):
         self.folder_images = plane.images
         self.sr_size = sr_size
         self.patch_size = patch_size
         self.num_phases = num_phases
-        for images, paths in zip(plane.images, plane.paths):
-            for image, path in zip(images, paths):
-                if sr_size > min(image.shape):
-                    raise ValueError(
-                        f"sr_size {sr_size} does not fit inside {path} "
-                        f"({image.shape[0]}x{image.shape[1]})."
-                    )
+        for path, image in plane.files():
+            height, width = image.shape
+            if sr_size > min(height, width):
+                raise ValueError(
+                    f"sr_size {sr_size} does not fit inside {path} ({height}x{width})."
+                )
 
     def sample(self, count, generator, folder=None):
+        """count crops from one folder, a random one unless given."""
         if folder is None:
             folder = self._draw(len(self.folder_images), generator)
         images = self.folder_images[folder]

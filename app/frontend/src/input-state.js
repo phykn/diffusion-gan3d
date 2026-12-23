@@ -1,8 +1,9 @@
 export const MIN_BLOCKS = 1
 export const PLANES = ['xy', 'xz', 'yz']
-// Volume axes are (z, y, x); each plane's normal and its (row, column) axes.
-const NORMAL = { xy: 0, xz: 1, yz: 2 }
-const PLANE_AXES = { xy: [1, 2], xz: [0, 2], yz: [0, 1] }
+export const AXIS_NAMES = ['Z', 'Y', 'X']
+// Axis numbers: each plane's normal, and the columns of the side planes.
+export const NORMAL = { xy: 0, xz: 1, yz: 2 }
+const COLUMN = { xz: 2, yz: 1 }
 const SUM_TOLERANCE = 1e-6
 
 function readInteger(value, min, max) {
@@ -23,19 +24,23 @@ export function normalizeBlocks(values, maximum) {
 }
 
 // LR voxels along one axis of `count` blocks that share 2 * overlap voxels.
-export function lrExtent(count, lrSize, overlap) {
-  return lrSize + (count - 1) * (lrSize - 2 * overlap)
+function lrExtent(count, { lr_size: size, overlap }) {
+  return size + (count - 1) * (size - 2 * overlap)
+}
+
+export function lastSection(plane, blocks, health) {
+  return lrExtent(blocks[NORMAL[plane]], health) - 1
 }
 
 export function normalizeAt(value, plane, blocks, health) {
-  return readInteger(value, 0, lrExtent(blocks[NORMAL[plane]], health.lr_size, health.overlap) - 1)
+  return readInteger(value, 0, lastSection(plane, blocks, health))
 }
 
 // XY anchors are centered. Side anchors start at the top output row, so the
 // crop's own source rows give the depth of the volume.
 export function anchorPlacement(plane, blocks, health) {
   if (plane === 'xy') return null
-  const width = lrExtent(blocks[PLANE_AXES[plane][1]], health.lr_size, health.overlap)
+  const width = lrExtent(blocks[COLUMN[plane]], health)
   return [0, Math.floor((width - health.lr_size) / 2)]
 }
 

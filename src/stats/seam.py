@@ -1,76 +1,66 @@
+import math
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 
-from src.device import wide_dtype
+INTERIOR_PAIRS = 64
+LARGEST_EDGE = 512
 
 
 @dataclass(frozen=True)
 class SeamQuality:
-    transition_tv: tuple[float | None, float | None, float | None]
-    continuation_delta: tuple[float | None, float | None, float | None]
+    """Worst slice pair near a tile seam against the pairs away from seams, per
+    axis; None for an axis without seams."""
+
+    # Total variation between the label transitions of both.
+    transition_tv: tuple[float | None, ...]
+    # Largest gap in the share of a phase that continues into the next slice.
+    continuation_delta: tuple[float | None, ...]
 
 
 def measure_seams(vol, seams, band_size, num_phases):
-    tvs = []
-    deltas = []
     width = max(1, min(band_size, 4))
-    for axis, positions in enumerate(seams):
-        if not positions:
-            tvs.append(None)
-            deltas.append(None)
-            continue
-        pair_count = vol.shape[axis] - 1
-        band = {
-            idx
-            for pos in positions
-            for idx in range(max(0, pos - width), min(pair_count, pos + width))
-        }
-        interior = sorted(set(range(pair_count)) - band)
-        if not interior:
-            tvs.append(None)
-            deltas.append(None)
-            continue
-        if len(interior) > 64:
-            selected = np.linspace(0, len(interior) - 1, num=64, dtype=int)
-            interior = [interior[idx] for idx in selected]
-        inner_counts = torch.zeros(
-            num_phases,
-            num_phases,
-            dtype=wide_dtype(vol.device),
-            device=vol.device,
-        )
-        band_counts = []
-        sections = vol.movedim(axis, 0)
-        stride = max(1, (max(sections.shape[-2:]) + 511) // 512)
-        sections = sections[:, ::stride, ::stride]
-        for idx in sorted(band | set(interior)):
-            counts = _transition_counts(sections[idx], sections[idx + 1], num_phases)
-            if idx in band:
-                band_counts.append(counts)
-            else:
-                inner_counts.add_(counts)
+    results = [
+        _measure_axis(vol.movedim(axis, 0), positions, width, num_phases)
+        for axis, positions in enumerate(seams)
+    ]
+    return SeamQuality(*zip(*results))
 
-        axis_tv = []
-        axis_delta = []
-        for seam_counts in band_counts:
-            axis_tv.append(_transition_tv(seam_counts, inner_counts))
-            delta = _continuation_delta(seam_counts, inner_counts)
-            if delta is not None:
-                axis_delta.append(delta)
-        tvs.append(max(axis_tv))
-        deltas.append(max(axis_delta) if axis_delta else None)
-    return SeamQuality(
-        transition_tv=tuple(tvs),
-        continuation_delta=tuple(deltas),
+
+def _measure_axis(slices, seams, width, num_phases):
+    pair_count = len(slices) - 1
+    near = {
+        index
+        for seam in seams
+        for index in range(max(0, seam - width), min(pair_count, seam + width))
+    }
+    away = sorted(set(range(pair_count)) - near)
+    if not near or not away:
+        return None, None
+    if len(away) > INTERIOR_PAIRS:
+        chosen = np.linspace(0, len(away) - 1, num=INTERIOR_PAIRS, dtype=int)
+        away = [away[index] for index in chosen]
+    stride = math.ceil(max(slices.shape[1:]) / LARGEST_EDGE)
+    slices = slices[:, ::stride, ::stride]
+
+    def count(index):
+        return _transition_counts(slices[index], slices[index + 1], num_phases)
+
+    interior = sum(count(index) for index in away)
+    seam_counts = [count(index) for index in sorted(near)]
+    deltas = [_continuation_delta(counts, interior) for counts in seam_counts]
+    return (
+        max(_transition_tv(counts, interior) for counts in seam_counts),
+        max((delta for delta in deltas if delta is not None), default=None),
     )
 
 
 def _transition_counts(previous, current, num_phases):
-    pairs = previous.reshape(-1).long() * num_phases + current.reshape(-1).long()
-    counts = torch.bincount(pairs, minlength=num_phases * num_phases)
-    return counts.reshape(num_phases, num_phases).to(wide_dtype(counts.device))
+    """How often phase i (row) is followed by phase j (column)."""
+    pairs = previous.flatten().long() * num_phases + current.flatten().long()
+    counts = torch.bincount(pairs, minlength=num_phases**2)
+    return counts.view(num_phases, num_phases).double()
 
 
 def _transition_tv(first, second):
@@ -78,11 +68,9 @@ def _transition_tv(first, second):
 
 
 def _continuation_delta(first, second):
-    first_totals = first.sum(dim=1)
-    second_totals = second.sum(dim=1)
-    supported = (first_totals > 0) & (second_totals > 0)
-    if not bool(supported.any()):
+    first_totals, second_totals = first.sum(1), second.sum(1)
+    in_both = (first_totals > 0) & (second_totals > 0)
+    if not in_both.any():
         return None
-    first_values = first.diagonal()[supported] / first_totals[supported]
-    second_values = second.diagonal()[supported] / second_totals[supported]
-    return float((first_values - second_values).abs().max())
+    gaps = first.diagonal() / first_totals - second.diagonal() / second_totals
+    return float(gaps[in_both].abs().max())

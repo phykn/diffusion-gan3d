@@ -1,90 +1,27 @@
 """Volume generation: LR from noise (with anchors and target fractions by DPS),
 then SR from LR to the source resolution."""
 
-import math
-from dataclasses import dataclass
-from functools import cached_property
-
 import torch
 
 from src.config.io import load_generation_settings
 from src.data.phases import encode_phases
 from src.data.resize import resize_phases
 from src.device import check_device, default_device
-from src.export import (
-    build_diffusion,
-    check_lr_source,
-    export_config,
-    load_denoiser,
-    read_export,
-)
+from src.export import check_lr_source, export_config, load_denoiser, read_export
 from src.sampling.anchors import PlaneAnchor
+from src.sampling.checks import check_non_negative, parse_shape
 from src.sampling.guidance import Guidance
 from src.sampling.inputs import DepthPlacement, TileInputs
 from src.sampling.memory import check_memory, estimate_memory
-from src.sampling.plan import (
-    check_non_negative,
-    choose_sr_margin,
-    make_plan,
-    parse_shape,
-)
+from src.sampling.plan import choose_margin, make_plan
 from src.sampling.sampler import Predictor, TileSampler
 from src.sampling.targets import FractionTarget
 
 __all__ = ["LowResolutionAPI", "PlaneAnchor", "SuperResolutionAPI"]
 
 
-def output_shape(blocks, shape, patch, overlap):
-    if blocks is not None and shape is not None:
-        raise ValueError("give only one of blocks and shape.")
-    if blocks is not None:
-        counts = parse_shape(blocks, "blocks")
-        if not 2 * overlap < patch:
-            raise ValueError(f"blocks need 0 <= 2 * overlap < patch ({patch}).")
-        result = tuple(patch + (n - 1) * (patch - 2 * overlap) for n in counts)
-    elif shape is not None:
-        result = parse_shape(shape, "shape")
-    else:
-        result = (patch,) * 3
-    if any(value < patch for value in result):
-        raise ValueError(f"every output axis must be at least the patch ({patch}).")
-    return result
-
-
-@dataclass(frozen=True)
-class SamplingRequest:
-    sampler: TileSampler
-    plan: object
-    channels: int
-    probabilities: bool
-    guided: bool = False
-    # The SR coarse input adds a volume to the denoiser input.
-    volume_input: bool = False
-    extra_host_bytes: int = 0
-
-    @cached_property
-    def estimate(self):
-        predictor = self.sampler.predictor
-        return estimate_memory(
-            self.plan,
-            predictor.num_phases,
-            self.channels,
-            predictor.device,
-            probabilities=self.probabilities,
-            guided=self.guided,
-            volume_input=self.volume_input,
-            extra_host_bytes=self.extra_host_bytes,
-        )
-
-    def sample(self, storage, **options):
-        storage = check_memory(self.estimate, self.sampler.predictor.device, storage)
-        return self.sampler.sample(
-            self.plan, storage=storage, probabilities=self.probabilities, **options
-        )
-
-
 class _StageAPI:
-    """One stage's export on a device: its settings and predictor."""
+    """One stage's export on a device."""
 
     stage = None
 
@@ -92,12 +29,36 @@ class _StageAPI:
         self.device = check_device(default_device() if device is None else device)
         self.payload = read_export(weights, self.stage)
         self.config = export_config(self.payload)
+        self.sr_size = self.config.data.sr_size
+        self.lr_size = self.config.data.lr_size
+        self.num_phases = self.config.data.num_phases
+        self.margin = choose_margin(self.config)
         model = load_denoiser(self.payload, self.config).to(self.device)
-        diffusion = build_diffusion(self.config).to(self.device)
-        self.predictor = Predictor(model, diffusion, self.config, self.device)
+        self.predictor = Predictor(model, self.config, self.device)
 
     def check_memory(self, estimate, storage="auto"):
+        """Where the state goes, "cpu" or "cuda"; MemoryError when it does not fit."""
         return check_memory(estimate, self.device, storage)
+
+    def _sample(
+        self, plan, inputs, *, probabilities, storage, progress, seed, guide=None
+    ):
+        estimate = estimate_memory(
+            self.config,
+            plan,
+            self.device,
+            probabilities=probabilities,
+            guided=guide is not None,
+        )
+        return TileSampler(
+            self.predictor,
+            plan,
+            inputs,
+            seed=seed,
+            guide=guide,
+            probabilities=probabilities,
+            storage=self.check_memory(estimate, storage),
+        ).run(progress)
 
 
 class LowResolutionAPI(_StageAPI):
@@ -108,18 +69,13 @@ class LowResolutionAPI(_StageAPI):
 
     def __init__(self, weights, device=None):
         super().__init__(weights, device)
-        data = self.config.data
-        self.sr_size = data.sr_size
-        self.lr_size = data.lr_size
         self.pixels_per_voxel = self.config.pixels_per_voxel
-        self.num_phases = data.num_phases
-        self.margin = self.predictor.model.downsample_factor
         self.settings = load_generation_settings()
 
     def prepare_image(self, image):
         """Source-resolution labels [H, W] as LR phase fractions for an
         anchor; H and W must be whole multiples of the LR voxel size."""
-        scale = round(self.pixels_per_voxel)
+        scale = self.config.data.scale
         if image.ndim != 2 or any(size % scale for size in image.shape):
             raise ValueError(
                 f"an anchor image must be 2D labels with sides that are multiples "
@@ -131,13 +87,23 @@ class LowResolutionAPI(_StageAPI):
         return probs.clamp_(0.0, 1.0)
 
     def plan(self, *, blocks=None, shape=None, overlap=None):
+        """The tiles of an output of `shape`, or of `blocks` training patches
+        per axis; one patch when neither is given."""
+        patch = self.lr_size
         overlap = check_non_negative(
             self.settings.overlap if overlap is None else overlap, "overlap"
         )
-        patch = self.lr_size
-        return make_plan(
-            output_shape(blocks, shape, patch, overlap), patch, self.margin, overlap
-        )
+        if blocks is not None and shape is not None:
+            raise ValueError("give only one of blocks and shape.")
+        if blocks is not None:
+            counts = parse_shape(blocks, "blocks")
+            if not 2 * overlap < patch:
+                raise ValueError(f"blocks need 0 <= 2 * overlap < patch ({patch}).")
+            shape = tuple(patch + (n - 1) * (patch - 2 * overlap) for n in counts)
+        shape = parse_shape(patch if shape is None else shape, "shape")
+        if any(size < patch for size in shape):
+            raise ValueError(f"every output axis must be at least the patch ({patch}).")
+        return make_plan(shape, patch, self.margin, overlap)
 
     def estimate_memory(
         self,
@@ -152,21 +118,13 @@ class LowResolutionAPI(_StageAPI):
         probabilities=False,
     ):
         plan = self.plan(blocks=blocks, shape=shape, overlap=overlap)
-        guided = self._guidance(guidance) > 0 and bool(
-            tuple(anchors) or fractions is not None or profile is not None
-        )
-        return self._request(plan, guided, probabilities).estimate
-
-    def _guidance(self, guidance):
-        return self.settings.guidance if guidance is None else guidance
-
-    def _request(self, plan, guided, probabilities):
-        return SamplingRequest(
-            TileSampler(self.predictor),
+        has_target = bool(anchors) or fractions is not None or profile is not None
+        return estimate_memory(
+            self.config,
             plan,
-            self.config.model.generator.channels[0],
-            probabilities,
-            guided=guided,
+            self.device,
+            probabilities=probabilities,
+            guided=has_target and self._strength(guidance) > 0,
         )
 
     def generate(self, anchors=(), **options):
@@ -185,7 +143,7 @@ class LowResolutionAPI(_StageAPI):
 
     def _generate(
         self,
-        anchors=(),
+        anchors,
         *,
         probabilities,
         blocks=None,
@@ -208,37 +166,25 @@ class LowResolutionAPI(_StageAPI):
         guide = Guidance(
             plan,
             self.num_phases,
-            self._guidance(guidance),
+            self._strength(guidance),
             self.device,
             self.predictor.diffusion,
-            anchors=tuple(anchors),
+            anchors=anchors,
             target=target,
             depth=depth,
         )
-        request = self._request(plan, guide.is_active, probabilities)
-        return request.sample(
-            storage,
-            seed=seed,
-            inputs=TileInputs(self.config, plan, self.device, depth),
-            guide=guide if guide.is_active else None,
+        return self._sample(
+            plan,
+            TileInputs(self.config, plan, self.device, depth),
+            probabilities=probabilities,
+            storage=storage,
             progress=progress,
+            seed=seed,
+            guide=guide if guide.is_active else None,
         )
 
-
-def lr_fractions(low, num_phases):
-    """LR labels (D, H, W) or fractions (C, D, H, W) as float32 fractions."""
-    if not isinstance(low, torch.Tensor):
-        raise TypeError("low must be a tensor.")
-    if low.dtype.is_floating_point:
-        if low.ndim != 4 or low.shape[0] != num_phases:
-            raise ValueError(f"LR fractions must have shape ({num_phases}, D, H, W).")
-        low = low.detach().to("cpu", torch.float32)
-        if not bool(torch.isfinite(low).all() & (low >= 0).all() & (low <= 1).all()):
-            raise ValueError("LR fractions must be finite and in [0, 1].")
-        return low
-    if low.ndim != 3:
-        raise ValueError("LR labels must have shape (D, H, W).")
-    return encode_phases(low.detach().cpu()[None], num_phases)[0]
+    def _strength(self, guidance):
+        return self.settings.guidance if guidance is None else guidance
 
 
 class SuperResolutionAPI(_StageAPI):
@@ -250,12 +196,7 @@ class SuperResolutionAPI(_StageAPI):
 
     def __init__(self, weights, device=None, lr_weights=None):
         super().__init__(weights, device)
-        data = self.config.data
-        self.sr_size = data.sr_size
-        self.lr_size = data.lr_size
-        self.scale = data.scale
-        self.num_phases = data.num_phases
-        self.margin = choose_sr_margin(self.scale)
+        self.scale = self.config.data.scale
         self.lr = LowResolutionAPI(
             self.payload["lr"] if lr_weights is None else lr_weights, self.device
         )
@@ -271,6 +212,7 @@ class SuperResolutionAPI(_StageAPI):
         return tile_size, min(8 // scale, (tile_size - 1) // (2 * scale)) * scale
 
     def plan(self, low_shape, *, tile_size=None, overlap=None):
+        """The HR tiles that refine an LR volume of low_shape."""
         scale = self.scale
         shape = tuple(n * scale for n in parse_shape(low_shape, "low shape"))
         tile_size, default_overlap = self.default_tiling(tile_size)
@@ -285,24 +227,13 @@ class SuperResolutionAPI(_StageAPI):
         self, low_shape, *, tile_size=None, overlap=None, probabilities=False
     ):
         plan = self.plan(low_shape, tile_size=tile_size, overlap=overlap)
-        return self._request(plan, probabilities).estimate
-
-    def _request(self, plan, probabilities):
-        scale = self.scale
-        low = math.prod(n // scale for n in plan.output_shape)
-        padded = math.prod(n // scale for n in plan.region_shape)
-        return SamplingRequest(
-            TileSampler(self.predictor),
-            plan,
-            self.config.model.generator.channels[0],
-            probabilities,
-            volume_input=True,
-            # The LR fractions and their padded copy stay in RAM.
-            extra_host_bytes=4 * self.num_phases * (low + padded),
+        return estimate_memory(
+            self.config, plan, self.device, probabilities=probabilities
         )
 
     def refine(self, low, **options):
-        """HR labels uint8 (D, H, W) * scale on the CPU."""
+        """HR labels uint8 (D, H, W) * scale on the CPU, from LR labels
+        (D, H, W) or fractions (C, D, H, W)."""
         return self._refine(low, probabilities=False, **options)
 
     def refine_probs(self, low, **options):
@@ -322,10 +253,30 @@ class SuperResolutionAPI(_StageAPI):
         depth_origin=0.0,
         depth_extent=None,
     ):
-        probs = lr_fractions(low, self.num_phases)
-        plan = self.plan(probs.shape[1:], tile_size=tile_size, overlap=overlap)
+        low = lr_fractions(low, self.num_phases)
+        plan = self.plan(low.shape[1:], tile_size=tile_size, overlap=overlap)
         depth = DepthPlacement(self.config, depth_origin, depth_extent)
-        inputs = TileInputs(self.config, plan, self.device, depth, low=probs)
-        return self._request(plan, probabilities).sample(
-            storage, seed=seed, inputs=inputs, progress=progress
+        return self._sample(
+            plan,
+            TileInputs(self.config, plan, self.device, depth, low),
+            probabilities=probabilities,
+            storage=storage,
+            progress=progress,
+            seed=seed,
         )
+
+
+def lr_fractions(low, num_phases):
+    """LR labels (D, H, W) or fractions (C, D, H, W) as float32 fractions."""
+    if not isinstance(low, torch.Tensor):
+        raise TypeError("low must be a tensor.")
+    if low.dtype.is_floating_point:
+        if low.ndim != 4 or low.shape[0] != num_phases:
+            raise ValueError(f"LR fractions must have shape ({num_phases}, D, H, W).")
+        low = low.detach().to("cpu", torch.float32)
+        if not bool(torch.isfinite(low).all() & (low >= 0).all() & (low <= 1).all()):
+            raise ValueError("LR fractions must be finite and in [0, 1].")
+        return low
+    if low.ndim != 3:
+        raise ValueError("LR labels must have shape (D, H, W).")
+    return encode_phases(low.detach().cpu()[None], num_phases)[0]

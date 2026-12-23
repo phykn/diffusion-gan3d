@@ -7,9 +7,17 @@ import pytest
 import torch
 
 from paper.scripts import evaluate_anode, evaluate_lr, evaluate_sr, make_figures
-from paper.scripts.common import cache_dir, cached
-from paper.scripts.evaluate_lr import nested_plane_order, pool_similarity
+from paper.scripts.anchors import nested_plane_order, pool_similarity
+from paper.scripts.common import (
+    cache_dir,
+    cached,
+    describe_crops,
+    make_reference,
+    real_crops,
+    training_image,
+)
 from paper.scripts.evaluate_sr import lr_agreement, upsample_linear, upsample_nearest
+from src.config.sample import build_stage_configs, load_sample
 
 ROOT = Path(__file__).parents[2]
 ASSETS = ROOT / "paper" / "assets"
@@ -84,24 +92,16 @@ def close(actual, expected, path=()):
 def test_the_real_crops_are_those_behind_the_assets():
     """Structure scores divide by the real crops' half-split errors, so the
     evaluation must draw the same crops as the runs in paper/assets."""
-    from paper.scripts.common import first_image, real_crops
-    from src.config.sample import build_stage_configs, load_sample
-    from src.stats.sections import label_sections, section_errors
-
     configs = build_stage_configs(load_sample("real"))
-    for stage, module, size in (
-        ("lr", evaluate_lr, configs["lr"].data.lr_size),
-        ("sr", evaluate_sr, configs["sr"].data.sr_size),
-    ):
-        config = configs[stage]
-        labels = label_sections(real_crops(config, size))
-        noise = section_errors(labels[0::2], labels[1::2])
-        actual = module.real_summary(labels, noise)
-        if stage == "lr":
-            source = first_image(config)[1]
-            actual |= {"tilt_phase1": evaluate_lr.real_tilt(source, config)}
+    lr, sr = configs["lr"], configs["sr"]
+    actual = {
+        "lr": describe_crops(make_reference(real_crops(lr, lr.data.lr_size)))
+        | {"tilt_phase1": evaluate_lr.real_tilt(training_image(lr), lr)},
+        "sr": evaluate_sr.real_summary(make_reference(real_crops(sr, sr.data.sr_size))),
+    }
+    for stage, summary in actual.items():
         expected = json.loads((ASSETS / f"{stage}-results.json").read_text())["real"]
-        close(actual, expected, (stage,))
+        close(summary, expected, (stage,))
 
 
 def test_a_full_evaluation_clears_the_smoke_marker(tmp_path):

@@ -1,10 +1,10 @@
 import logging
 import math
 
-import torch
 from fastapi.responses import Response
 
 from src.axes import AXES, PORE_PHASE
+from src.device import is_out_of_memory
 from src.stats.volume import tortuosity
 
 logger = logging.getLogger(__name__)
@@ -37,9 +37,8 @@ def pore_tortuosity(volume, axis, device):
     try:
         return tortuosity(volume, phase=PORE_PHASE, axis=axis, device=device)
     except (RuntimeError, ValueError, ZeroDivisionError) as exc:
-        # Memory exhaustion is a request failure, not a missing metric; MPS
-        # reports it as a plain RuntimeError.
-        if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc):
+        # Memory exhaustion is a request failure, not a missing metric.
+        if is_out_of_memory(exc):
             raise
         logger.warning("pore tortuosity unavailable: %s", exc)
         return None

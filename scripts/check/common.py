@@ -1,55 +1,43 @@
-import argparse
+"""What the check scripts share: flags, a run's export, and saved results."""
+
 import json
 from datetime import datetime
 from pathlib import Path
 
-import matplotlib.pyplot as plt
-
-from src.axes import PLANES
+from scripts.check.figures import save_preview
+from src.api import LowResolutionAPI, SuperResolutionAPI
+from src.cli import add_device_argument, non_negative_float, positive_float
 from src.config.io import PROJECT_ROOT, load_generation_settings
 from src.console import path_field
-from src.device import default_device
 from src.export import VERSION, read_export, resolve_export
 from src.storage import save_volume
 
 # Flags -------------------------------------------------------------------
 
 
-def non_negative_float(value):
-    parsed = float(value)
-    if not 0.0 <= parsed < float("inf"):
-        raise argparse.ArgumentTypeError("value must be finite and non-negative")
-    return parsed
-
-
-def positive_float(value):
-    parsed = float(value)
-    if not 0.0 < parsed < float("inf"):
-        raise argparse.ArgumentTypeError("value must be finite and positive")
-    return parsed
-
-
-def positive_int(value):
-    parsed = int(value)
-    if parsed < 1:
-        raise argparse.ArgumentTypeError("value must be positive")
-    return parsed
-
-
-def non_negative_int(value):
-    parsed = int(value)
-    if parsed < 0:
-        raise argparse.ArgumentTypeError("value must be non-negative")
-    return parsed
-
-
-def add_device_argument(parser):
+def add_run_arguments(parser, stage):
+    """The flags of every check that generates volumes with a run's model."""
     parser.add_argument(
-        "--device",
-        choices=("cpu", "cuda", "mps"),
-        default=default_device(),
-        help="Compute device; CUDA, then Apple MPS, then CPU when available.",
+        "--run",
+        type=Path,
+        help=f"Training run: run/NAME, NAME, NAME-lr or NAME-sr; its {stage.upper()} "
+        "export is used (default: the newest run in run/).",
     )
+    parser.add_argument(
+        "--depth-origin",
+        type=float,
+        help="Source pixels from the coating surface to the volume's top row "
+        "(default: 0).",
+    )
+    parser.add_argument(
+        "--depth-extent",
+        type=positive_float,
+        help="Coating thickness in source pixels (default: the training side image "
+        "height; required when those heights differ).",
+    )
+    add_seed_argument(parser)
+    add_out_argument(parser)
+    add_device_argument(parser)
 
 
 def add_seed_argument(parser):
@@ -66,41 +54,19 @@ def add_out_argument(parser):
     )
 
 
-def add_view_argument(parser):
-    parser.add_argument(
-        "--view", action="store_true", help="Open the result in the Napari 3D viewer."
-    )
-
-
-def add_run_argument(parser, stage):
-    parser.add_argument(
-        "--run",
-        type=Path,
-        help=f"Training run: run/NAME, NAME, NAME-lr or NAME-sr; its {stage.upper()} "
-        "export is used (default: the newest run in run/).",
-    )
-
-
-def add_guidance_argument(parser, what="anchors and target fractions"):
+def add_guidance_argument(parser):
     parser.add_argument(
         "--guidance",
         type=non_negative_float,
-        help=f"DPS strength toward {what}; 0 turns it off (default: config/generation.yaml).",
+        default=load_generation_settings().guidance,
+        help="DPS strength toward anchors and target fractions; 0 turns it off "
+        "(default: config/generation.yaml).",
     )
 
 
-def add_depth_arguments(parser):
+def add_view_argument(parser):
     parser.add_argument(
-        "--depth-origin",
-        type=float,
-        help="Source pixels from the coating surface to the volume's top row "
-        "(default: 0).",
-    )
-    parser.add_argument(
-        "--depth-extent",
-        type=positive_float,
-        help="Coating thickness in source pixels (default: the training side image "
-        "height; required when those heights differ).",
+        "--view", action="store_true", help="Open the result in the Napari 3D viewer."
     )
 
 
@@ -110,16 +76,18 @@ def depth_options(args):
     return {"depth_origin": origin, "depth_extent": args.depth_extent}
 
 
-def add_generation_arguments(parser, *, guidance=True):
-    """Flags shared by the LR checks."""
-    add_run_argument(parser, "lr")
-    add_seed_argument(parser)
-    if guidance:
-        add_guidance_argument(parser)
-    add_depth_arguments(parser)
-    add_out_argument(parser)
-    add_view_argument(parser)
-    add_device_argument(parser)
+# Runs --------------------------------------------------------------------
+
+
+def load_api(args, script, stage):
+    """Make the results folder, then load --run's export, stored as args.weight."""
+    make_results_folder(args, script)
+    args.weight = find_export(args.run, stage)
+    if stage == "lr":
+        path_field("Weights", args.weight)
+        return LowResolutionAPI(args.weight, args.device)
+    path_field("SR weights", args.weight)
+    return SuperResolutionAPI(args.weight, args.device)
 
 
 def find_export(run, stage):
@@ -131,10 +99,8 @@ def find_export(run, stage):
     if not path.exists() and not path.is_absolute():
         path = PROJECT_ROOT / "run" / path
     if path.is_file():
-        return resolve_export(path).resolve()
-    name = path.name
-    for suffix in ("-lr", "-sr"):
-        name = name.removesuffix(suffix)
+        return path.resolve()
+    name = path.name.removesuffix("-lr").removesuffix("-sr")
     folder = path.with_name(f"{name}-{stage}")
     try:
         read_export(folder, stage)
@@ -159,103 +125,37 @@ def newest_export(stage):
 # Results -----------------------------------------------------------------
 
 
-def prepare_output(args, script):
-    plt.switch_backend("Agg")
+def make_results_folder(args, script):
     if args.out is None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         args.out = PROJECT_ROOT / "checks" / f"{stamp}_{Path(script).stem}"
     args.out = args.out.expanduser().resolve()
     args.out.mkdir(parents=True, exist_ok=True)
     path_field("Results", args.out)
-    return args.out
-
-
-def prepare_check(args, script, stage="lr"):
-    """The results folder, the export (args.weight) and config/generation.yaml, with
-    unset --guidance taken from it."""
-    prepare_output(args, script)
-    args.weight = find_export(args.run, stage)
-    path_field("Weights", args.weight)
-    settings = load_generation_settings()
-    if getattr(args, "guidance", False) is None:
-        args.guidance = settings.guidance
-    return settings
-
-
-def write_json(path, data):
-    with path.open("w", encoding="utf-8") as stream:
-        json.dump(data, stream, indent=2)
-        stream.write("\n")
-    return path
 
 
 def save_results(volume, args, num_phases):
+    """volume.tiff, its middle sections and the settings that made it."""
     path = args.out / "volume.tiff"
     save_volume(volume, path)
     path_field("Volume", path)
-    fig = slice_figure(volume, num_phases)
-    fig.savefig(path.with_suffix(".png"), dpi=150)
-    plt.close(fig)
+    preview = path.with_suffix(".png")
+    save_preview(volume, num_phases, preview)
     metadata = {
         key: str(value) if isinstance(value, Path) else value
         for key, value in vars(args).items()
     }
     metadata["shape"] = list(volume.shape)
     write_json(path.with_suffix(".json"), metadata)
-    path_field("Preview", path.with_suffix(".png"))
+    path_field("Preview", preview)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def format_phases(values):
     return "  ".join(
         f"phase {phase}: {float(value):.2%}" for phase, value in enumerate(values)
     )
-
-
-# Figures -----------------------------------------------------------------
-
-
-def middle_slices(volume):
-    """Center xy, xz and yz sections."""
-    middle = tuple(size // 2 for size in volume.shape)
-    return volume[middle[0]], volume[:, middle[1]], volume[:, :, middle[2]]
-
-
-def show_labels(panel, image, num_phases, title):
-    panel.imshow(
-        image.numpy(),
-        cmap="gray",
-        vmin=-0.5,
-        vmax=num_phases - 0.5,
-        interpolation="nearest",
-    )
-    panel.set_title(title)
-    panel.axis("off")
-
-
-def slice_figure(volume, num_phases):
-    fig, panels = plt.subplots(1, 3, figsize=(10, 4))
-    for panel, plane, image in zip(panels, PLANES, middle_slices(volume), strict=True):
-        show_labels(panel, image, num_phases, plane)
-    fig.tight_layout()
-    return fig
-
-
-def show_volumes(args, **volumes):
-    """Open the volumes as Napari label layers when --view is given; LR layers
-    are scaled to the last volume's grid."""
-    if not args.view:
-        return
-    import napari
-
-    viewer = napari.Viewer()
-    size = list(volumes.values())[-1].shape[0]
-    for name, volume in volumes.items():
-        scale = size / volume.shape[0]
-        viewer.add_labels(
-            volume.cpu().numpy(),
-            name=name,
-            scale=(scale,) * 3,
-            translate=((scale - 1) / 2,) * 3,
-        )
-    viewer.dims.ndisplay = 3
-    napari.run()

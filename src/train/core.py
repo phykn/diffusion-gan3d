@@ -1,17 +1,10 @@
+import copy
 from dataclasses import dataclass, field
 
 import torch
 
 from src.axes import PLANES
-from src.config.schema import (
-    ADAM_BETA1,
-    BETA2_START,
-    DEPTH_FREQUENCIES,
-    LATENT_CHANNELS,
-    MIRROR_MAX_GAP,
-    MIRROR_TOLERANCE,
-    TRANSITION_MAX_GAP,
-)
+from src.config.schema import LATENT_CHANNELS
 from src.data.augment import flip_sections
 from src.data.crops import CropSampler
 from src.data.depth import encode_depth, voxel_depths
@@ -19,29 +12,26 @@ from src.device import gpu_amp
 from src.export import build_denoiser, build_diffusion, export_payload
 from src.rng import RunRandom, randint, randn
 from src.train.burn_in import burn_in_values
-from src.train.critics import build_critics, critic_losses, score_pairs
+from src.train.critics import build_critics, critic_losses
 from src.train.losses.gan import relativistic_loss
 from src.train.losses.mirror_balance import mirror_balance_loss
 from src.train.losses.transition import real_transition_loss
-from src.train.metrics import materialize, structure_metrics
-from src.train.optimization import (
-    adam,
-    build_ema,
-    step_optimizer,
-    update_ema,
-    validate_loss,
-)
-from src.train.sections import Pairs, RealCrops, sample_sections
+from src.train.metrics import structure_metrics, to_numbers
+from src.train.optimization import check_loss, step_optimizer, update_ema
+from src.train.sections import Pairs, Sections, sample_sections
 
 
-@dataclass
+@dataclass(frozen=True)
 class StepInputs:
-    step: int
     transition: int
-    real: dict[int, RealCrops]
-    depths: torch.Tensor  # [V, p] row depths of the generated volumes
-    conditions: dict  # denoiser inputs besides x_t, time and latent
-    extra: dict = field(default_factory=dict)
+    # The real crops {axis: Sections} of the step.
+    real: dict
+    # Row depths [V, patch] of the generated volumes.
+    depths: torch.Tensor
+    # Denoiser inputs besides x_t+1, time, latent and depth.
+    conditions: dict = field(default_factory=dict)
+    # The clean LR fractions that SR refines.
+    low: torch.Tensor | None = None
     diagnostics: dict = field(default_factory=dict)
 
 
@@ -55,38 +45,38 @@ class Trainer:
     (src/train/lr.py, sr.py) supply their inputs and any further terms.
     """
 
+    # The LR export that an SR export carries.
+    lr_export = None
+
     def __init__(self, config, device, planes):
         self.config = config
         self.device = torch.device(device)
         self.random = RunRandom(config.train.seed, device)
-        self.planes = tuple(plane for plane in PLANES if plane in planes)
-        self.axes = tuple(PLANES.index(plane) for plane in self.planes)
-        self.side_axes = tuple(axis for axis in self.axes if axis != 0)
         self.patch_size = config.patch_size
         self.num_phases = config.data.num_phases
-        self.frequencies = DEPTH_FREQUENCIES
-        self.pixels_per_voxel = config.pixels_per_voxel
-        self.samplers = {
-            PLANES.index(plane): CropSampler(
-                images, config.data.sr_size, self.patch_size, self.num_phases
-            )
-            for plane, images in planes.items()
+        # The planes with images, by the axis they are normal to.
+        self.planes = {
+            axis: plane for axis, plane in enumerate(PLANES) if plane in planes
         }
+        self.samplers = {
+            axis: CropSampler(
+                planes[plane], config.data.sr_size, self.patch_size, self.num_phases
+            )
+            for axis, plane in self.planes.items()
+        }
+        self.side_axes = [axis for axis in self.planes if axis != 0]
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(config.train.seed)
             denoiser = build_denoiser(config)
             critics = build_critics(config)
         self.denoiser = denoiser.to(self.device)
-        self.ema = build_ema(self.denoiser)
+        self.ema = copy.deepcopy(self.denoiser).eval().requires_grad_(False)
         self.critics = critics.to(self.device)
-        self.diffusion = build_diffusion(config).to(self.device)
-        betas = (ADAM_BETA1, BETA2_START)
+        self.diffusion = build_diffusion(config)
+        # The burn-in sets the rate and betas of every step.
         self.optimizers = {
-            "generator": adam(self.denoiser, config.optim.lr, betas),
-            **{
-                plane: adam(critic, config.optim.lr, betas)
-                for plane, critic in self.critics.items()
-            },
+            name: torch.optim.Adam(model.parameters(), fused=True)
+            for name, model in {"generator": self.denoiser, **self.critics}.items()
         }
         # fp16 denoiser under the GradScaler on CUDA and MPS; the critics score
         # the generator's samples in fp16 on CUDA only: on MPS (torch 2.14) fp16
@@ -95,81 +85,81 @@ class Trainer:
         self.denoiser_amp = gpu_amp(self.device)
         self.critic_amp = self.device.type == "cuda"
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.denoiser_amp)
-        self.updates = {name: 0 for name in (*self.critics, "generator")}
+        self.updates = dict.fromkeys((*self.critics, "generator"), 0)
         self.completed_steps = 0
-
-    def prepare(self, step, transition):
-        raise NotImplementedError
-
-    def objective(self, inputs, clean_probs):
-        """Stage-specific generator terms: (loss or None, metrics)."""
-        return None, {}
-
-    def export_payload(self, step, model):
-        """The stage's export of EMA weights model at step (SR adds its LR)."""
-        return export_payload(self.config, step, model)
-
-    def stage_state(self):
-        return {}
 
     def state_dict(self):
         return {
+            "step": self.completed_steps,
             "models": {
                 "generator": self.denoiser.state_dict(),
                 "ema": self.ema.state_dict(),
                 "critics": {
-                    name: model.state_dict() for name, model in self.critics.items()
+                    plane: critic.state_dict() for plane, critic in self.critics.items()
                 },
             },
             "optimizers": {
-                name: opt.state_dict() for name, opt in self.optimizers.items()
+                name: optimizer.state_dict()
+                for name, optimizer in self.optimizers.items()
             },
             "scaler": self.scaler.state_dict(),
             "updates": dict(self.updates),
             "rng": self.random.state(),
-            **self.stage_state(),
         }
 
     def load_state_dict(self, state):
         models = state["models"]
-        if (
-            models["critics"].keys() != self.critics.keys()
-            or state["optimizers"].keys() != self.optimizers.keys()
-        ):
-            raise ValueError("critic planes do not match the checkpoint.")
         self.denoiser.load_state_dict(models["generator"])
         self.ema.load_state_dict(models["ema"])
-        for name, critic in self.critics.items():
-            critic.load_state_dict(models["critics"][name])
+        for plane, critic in self.critics.items():
+            critic.load_state_dict(models["critics"][plane])
         for name, optimizer in self.optimizers.items():
             optimizer.load_state_dict(state["optimizers"][name])
+        # Empty when saved on the CPU, which has no scaler.
         if state["scaler"]:
             self.scaler.load_state_dict(state["scaler"])
         self.updates = dict(state["updates"])
         self.random.load_state(state["rng"])
         self.completed_steps = state["step"]
 
+    def export(self):
+        """The export of the EMA weights after the last completed step."""
+        return export_payload(
+            self.config,
+            self.completed_steps,
+            self.ema.state_dict(),
+            lr=self.lr_export,
+        )
+
     def step(self, step, transition=None):
+        """Run step number `step` at a random transition unless one is given;
+        returns its metrics."""
         scheduled = self.apply_burn_in(step)
-        self.denoiser.train()
-        self.critics.train()
-        inputs = self.prepare(step, transition)
+        if transition is None:
+            timesteps = self.diffusion.timesteps
+            transition = int(randint(timesteps, (), self.random["train"]))
+        inputs = self.prepare(transition)
         previous, current, prediction = self.generate_pair(inputs)
         clean_probs = (prediction + 1.0) * 0.5
-        fake = self.fake_pairs(previous, current, inputs)
+        fake = self.fake_pairs(inputs, previous, current)
         real = self.real_pairs(inputs)
-        critic_metrics = self.update_critics(inputs.transition, fake, real, scheduled)
-        updated, generator_metrics = self.update_generator(
+        critic_metrics = self.update_critics(
+            transition, fake, real, scheduled.penalty_scale
+        )
+        stepped, generator_metrics = self.update_generator(
             inputs, clean_probs, fake, real
         )
         self.scaler.update()
-        structure = self.measure_structure(step, inputs, clean_probs)
-        self.completed_steps = step + 1
-        if updated:
+        if stepped:
             update_ema(self.ema, self.denoiser, scheduled.ema_decay)
-        return materialize(
+        self.completed_steps = step + 1
+        every = self.config.train.structure_every_steps
+        structure = {}
+        if every and self.completed_steps % every == 0:
+            structure = structure_metrics(clean_probs, inputs.real)
+        return to_numbers(
             {
-                "sampling/transition": inputs.transition,
+                "sampling/transition": transition,
                 **inputs.diagnostics,
                 **critic_metrics,
                 **generator_metrics,
@@ -182,234 +172,181 @@ class Trainer:
         values = burn_in_values(self.config, step)
         for optimizer in self.optimizers.values():
             for group in optimizer.param_groups:
-                group["lr"] = values.lr
-                group["betas"] = values.betas
+                group.update(lr=values.lr, betas=values.betas)
         return values
 
-    def sample_transition(self, transition=None):
-        if transition is not None:
-            return transition
-        timesteps = self.diffusion.timesteps
-        return int(torch.randint(timesteps, (), generator=self.random["train"]))
-
-    def real_crops(self):
-        """real_batch_size crops of every plane; side crops carry row depths."""
-        count = self.config.train.real_batch_size
-        crops = {}
-        for axis in self.axes:
-            sample = self.samplers[axis].sample(count, self.random["data"])
-            real = RealCrops(images=sample.images.to(self.device))
-            if axis != 0:
-                real.origins = sample.depth_origins
-                real.extents = sample.depth_extents
-                real.depths = self.row_depths(real.origins, real.extents)
-            crops[axis] = real
-        return crops
-
-    def row_depths(self, origins, extents):
-        return voxel_depths(
-            self.patch_size, origins, self.pixels_per_voxel, extents, self.device
-        )
-
-    def volume_depths(self, real):
-        """The row depths of the generated volumes, each from a real side
-        crop of this step on a randomly chosen side plane."""
-        generator = self.random["train"]
-        axis = self.side_axes[int(randint(len(self.side_axes), (), generator))]
-        batch = self.config.train.volume_batch_size
-        return real[axis].depths[:batch]
-
-    def encode(self, depths):
-        return encode_depth(depths, self.frequencies)
+    def prepare(self, transition):
+        """The StepInputs of one step."""
+        raise NotImplementedError
 
     def generate_pair(self, inputs):
         """Run the reverse chain from noise to x_t+1 without gradients, then
         take the transition t step with them. Returns (x_t, x_t+1, x0 pred)."""
-        transition = inputs.transition
-        conditions = {"depth": self.encode(inputs.depths), **inputs.conditions}
-        batch = len(inputs.depths)
-        shape = (batch, self.num_phases, *(self.patch_size,) * 3)
-        current = self.noise(shape)
-        timesteps = self.diffusion.timesteps
+        conditions = {"depth": encode_depth(inputs.depths), **inputs.conditions}
+        volumes = (len(inputs.depths), self.num_phases, *(self.patch_size,) * 3)
+        current = self.noise(volumes)
+        later = range(inputs.transition + 1, self.diffusion.timesteps)
         with torch.no_grad(), self.autocast(self.denoiser_amp):
-            for index in reversed(range(transition + 1, timesteps)):
-                prediction = self.denoiser(
-                    current,
-                    self.make_time(index, batch),
-                    self.latent(batch),
-                    **conditions,
-                )
-                current = self.diffusion.sample_posterior(
-                    current, prediction, index, self.noise(shape)
-                )
-        latent = self.latent(batch)
-        noise = self.noise(shape) if transition else None
+            for transition in reversed(later):
+                current, _ = self.denoise(current, transition, conditions)
+        # Not in the context above: it caches the fp16 weights without gradients.
         with self.autocast(self.denoiser_amp):
-            prediction = self.denoiser(
-                current, self.make_time(transition, batch), latent, **conditions
-            )
-            previous = self.diffusion.sample_posterior(
-                current, prediction, transition, noise
-            )
+            previous, prediction = self.denoise(current, inputs.transition, conditions)
         return previous, current, prediction
 
-    def make_time(self, transition, batch):
-        return torch.full((batch,), transition, device=self.device, dtype=torch.long)
-
-    def latent(self, batch):
-        channels = LATENT_CHANNELS
-        return randn((batch, channels), self.random["train"], self.device)
-
-    def noise(self, shape):
-        return torch.randn(shape, generator=self.random["noise"], device=self.device)
-
-    def autocast(self, enabled):
-        return torch.autocast(
-            device_type=self.device.type, dtype=torch.float16, enabled=enabled
+    def denoise(self, current, transition, conditions):
+        """x_t from x_t+1, and the clean prediction it was drawn with."""
+        latent = randn(
+            (len(current), LATENT_CHANNELS), self.random["train"], self.device
         )
+        prediction = self.denoiser(current, transition, latent, **conditions)
+        noise = self.noise(current.shape) if transition else None
+        previous = self.diffusion.sample_posterior(
+            current, prediction, transition, noise
+        )
+        return previous, prediction
 
-    def fake_pairs(self, previous, current, inputs):
+    def fake_pairs(self, inputs, previous, current):
+        """Random sections of the generated volumes, per axis."""
         count = self.config.train.slice_pairs_per_plane
-        encoded = self.encode(inputs.depths)
+        encoded = encode_depth(inputs.depths)
         pairs = {}
-        for axis in self.axes:
+        for axis in self.planes:
             sections, owners = sample_sections(
                 (previous, current), axis, count, self.random["pairs"]
             )
-            depth = encoded[owners] if axis != 0 else None
+            depth = None if axis == 0 else encoded[owners]
             flipped = flip_sections(sections, axis, self.random["augment"])
             pairs[axis] = Pairs(*flipped, depth)
         return pairs
 
     def real_pairs(self, inputs):
+        """The real crops noised to the transition, per axis."""
         pairs = {}
-        for axis in self.axes:
-            real = inputs.real[axis]
-            images = real.images.mul(2.0).sub(1.0)
-            sections = self.diffusion.sample_pair(
-                images,
-                inputs.transition,
-                self.noise(images.shape),
-                self.noise(images.shape),
-            )
-            depth = None if real.depths is None else self.encode(real.depths)
+        for axis, crops in inputs.real.items():
+            clean = crops.images.mul(2.0).sub(1.0)
+            noises = self.noise(clean.shape), self.noise(clean.shape)
+            sections = self.diffusion.sample_pair(clean, inputs.transition, *noises)
+            depth = None if axis == 0 else encode_depth(crops.depths)
             flipped = flip_sections(sections, axis, self.random["augment"])
             pairs[axis] = Pairs(*flipped, depth)
         return pairs
 
-    def update_critics(self, transition, fake, real, scheduled):
-        """Step every plane critic once; return the metrics."""
-        gamma = self.config.loss.gradient_penalty * scheduled.penalty_scale
-        metrics = {}
-        adversarial, penalties = [], []
-        for axis, plane in zip(self.axes, self.planes, strict=True):
-            optimizer = self.optimizers[plane]
-            optimizer.zero_grad(set_to_none=True)
-            losses, real_score, fake_score = critic_losses(
-                self.critics[plane],
-                real[axis],
-                fake[axis],
-                transition,
-                gamma,
+    def update_critics(self, transition, fake, real, penalty_scale):
+        """Step every plane critic once; returns the metrics."""
+        gamma = self.config.loss.gradient_penalty * penalty_scale
+        metrics, adversarial, penalties = {}, [], []
+        for axis, plane in self.planes.items():
+            self.optimizers[plane].zero_grad()
+            losses = critic_losses(
+                self.critics[plane], real[axis], fake[axis], transition, gamma
             )
-            metrics[f"score/{plane}/real"] = real_score[0].detach().mean()
-            metrics[f"score/{plane}/fake"] = fake_score[0].detach().mean()
-            metrics[f"critic/{plane}"] = losses.adversarial.detach()
-            metrics[f"r1/{plane}"] = losses.r1.detach()
-            metrics[f"r2/{plane}"] = losses.r2.detach()
-            loss = validate_loss(losses.total, f"critic {plane}")
-            self.scaler.scale(loss).backward()
-            stepped, gradient = step_optimizer(optimizer, self.scaler, plane)
-            metrics.update(gradient)
-            if stepped:
-                self.updates[plane] += 1
-            adversarial.append(losses.adversarial.detach())
-            penalties.append((losses.r1 + losses.r2).detach())
+            check_loss(losses.total, f"critic {plane}")
+            _, gradient = self.step_optimizer(plane, losses.total)
+            adversarial.append(losses.adversarial)
+            penalties.append(losses.r1 + losses.r2)
+            metrics |= {
+                f"score/{plane}/real": losses.real_score,
+                f"score/{plane}/fake": losses.fake_score,
+                f"critic/{plane}": losses.adversarial,
+                f"r1/{plane}": losses.r1,
+                f"r2/{plane}": losses.r2,
+                **gradient,
+            }
         metrics["loss/critic"] = torch.stack(adversarial).mean()
         metrics["loss/gradient_penalty"] = torch.stack(penalties).mean()
         return metrics
 
     def update_generator(self, inputs, clean_probs, fake, real):
-        """Step the generator once; return whether it stepped and its metrics."""
-        optimizer = self.optimizers["generator"]
-        optimizer.zero_grad(set_to_none=True)
+        """Step the generator once; returns whether it stepped and the metrics."""
+        self.optimizers["generator"].zero_grad()
         self.critics.requires_grad_(False)
-        try:
-            # The critics score the fake pairs, so the critics' precision applies.
-            with self.autocast(self.critic_amp):
-                adversarial = self.adversarial_loss(inputs.transition, fake, real)
-            total, metrics = adversarial, {}
-            for value, values in (
-                self.real_transition_term(inputs, clean_probs),
-                self.mirror_balance_term(clean_probs),
-                self.objective(inputs, clean_probs),
-            ):
-                metrics.update(values)
-                if value is not None:
-                    total = total + value
-            total = validate_loss(total, "generator")
-            self.scaler.scale(total).backward()
-            stepped, gradient = step_optimizer(optimizer, self.scaler, "generator")
-            if stepped:
-                self.updates["generator"] += 1
-        finally:
-            self.critics.requires_grad_(True)
+        # The critics score the fake pairs, so the critics' precision applies.
+        with self.autocast(self.critic_amp):
+            adversarial = self.adversarial_loss(inputs.transition, fake, real)
+        total, metrics = adversarial, {}
+        for term, values in self.generator_terms(inputs, clean_probs):
+            total = total + term
+            metrics |= values
+        check_loss(total, "generator")
+        stepped, gradient = self.step_optimizer("generator", total)
+        self.critics.requires_grad_(True)
         return stepped, {
-            "loss/generator": adversarial.detach(),
-            "loss/generator_total": total.detach(),
+            "loss/generator": adversarial,
+            "loss/generator_total": total,
             **metrics,
             **gradient,
         }
 
+    def step_optimizer(self, name, loss):
+        self.scaler.scale(loss).backward()
+        stepped, metrics = step_optimizer(self.optimizers[name], self.scaler, name)
+        self.updates[name] += stepped
+        return stepped, metrics
+
     def adversarial_loss(self, transition, fake, real):
-        losses = [
-            relativistic_loss(
-                score_pairs(self.critics[plane], fake[axis], transition),
-                score_pairs(self.critics[plane], real[axis], transition),
-            )
-            for axis, plane in zip(self.axes, self.planes, strict=True)
-        ]
+        losses = []
+        for axis, plane in self.planes.items():
+            critic = self.critics[plane]
+            fake_scores = critic(*fake[axis], transition)
+            real_scores = critic(*real[axis], transition)
+            losses.append(relativistic_loss(fake_scores, real_scores))
         return torch.stack(losses).mean()
 
-    def real_transition_term(self, inputs, clean_probs):
-        """Real transitions of the clean prediction, at transition 0 only:
-        there the prediction is the sample. Side planes only: the depth of a
-        real xy section is unknown, and its phase fractions depend on it."""
-        weight = self.config.loss.real_transition
-        if not (weight > 0 and inputs.transition == 0):
-            return None, {}
-        real, fake, real_depths, fake_depths = {}, {}, {}, {}
+    def generator_terms(self, inputs, clean_probs):
+        """The weighted loss terms besides the critics' score, each with its
+        metrics."""
+        loss = self.config.loss
+        # At transition 0 only: there the prediction is the sample.
+        if loss.real_transition > 0 and inputs.transition == 0:
+            sections = self.side_sections(inputs, clean_probs)
+            value, metrics = real_transition_loss(sections)
+            metrics["loss/real_transition"] = value
+            yield loss.real_transition * value, metrics
+        # The prediction of every transition must keep the mirror symmetry.
+        if loss.mirror_balance > 0:
+            value, metrics = mirror_balance_loss(clean_probs)
+            metrics["loss/mirror_balance"] = value
+            yield loss.mirror_balance * value, metrics
+
+    def side_sections(self, inputs, clean_probs):
+        """(real, generated) Sections per side axis, unflipped, so directions
+        keep their meaning. Not xy: the depth of a real xy section is unknown,
+        and its phase fractions depend on it."""
         count = self.config.train.slice_pairs_per_plane
+        sections = {}
         for axis in self.side_axes:
-            crops = inputs.real[axis]
-            real[axis] = crops.images
-            # Unflipped sections, so directions keep their meaning.
-            (sections,), owners = sample_sections(
+            (images,), owners = sample_sections(
                 (clean_probs,), axis, count, self.random["pairs"]
             )
-            fake[axis] = sections
-            real_depths[axis] = crops.depths
-            fake_depths[axis] = inputs.depths[owners]
-        value, metrics = real_transition_loss(
-            real, fake, TRANSITION_MAX_GAP, real_depths, fake_depths
-        )
-        metrics["loss/real_transition"] = value.detach()
-        return weight * value, metrics
+            generated = Sections(images, inputs.depths[owners])
+            sections[axis] = inputs.real[axis], generated
+        return sections
 
-    def mirror_balance_term(self, clean_probs):
-        weight = self.config.loss.mirror_balance
-        if not weight > 0:
-            return None, {}
-        # The x0 prediction of every transition must keep the mirror symmetry.
-        value, metrics = mirror_balance_loss(
-            clean_probs, MIRROR_MAX_GAP, MIRROR_TOLERANCE
-        )
-        metrics["loss/mirror_balance"] = value.detach()
-        return weight * value, metrics
+    def real_crops(self):
+        """real_batch_size crops per axis; side crops carry row depths."""
+        crops = {}
+        for axis, sampler in self.samplers.items():
+            sample = sampler.sample(
+                self.config.train.real_batch_size, self.random["data"]
+            )
+            depths = None
+            if axis != 0:
+                depths = self.row_depths(sample.depth_origins, sample.depth_extents)
+            crops[axis] = Sections(sample.images.to(self.device), depths)
+        return crops
 
-    def measure_structure(self, step, inputs, clean_probs):
-        every = self.config.train.structure_every_steps
-        if not every or (step + 1) % every:
-            return {}
-        real = {axis: crops.images for axis, crops in inputs.real.items()}
-        return structure_metrics(clean_probs, real)
+    def row_depths(self, origins, extents):
+        return voxel_depths(
+            self.patch_size,
+            origins,
+            self.config.pixels_per_voxel,
+            extents,
+            self.device,
+        )
+
+    def noise(self, shape):
+        return torch.randn(shape, generator=self.random["noise"], device=self.device)
+
+    def autocast(self, enabled):
+        return torch.autocast(self.device.type, dtype=torch.float16, enabled=enabled)

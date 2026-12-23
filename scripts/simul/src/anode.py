@@ -2,6 +2,7 @@ import numpy as np
 
 from scripts.simul.src.packing import (
     SHAPE_LIBRARY,
+    check_sizes,
     make_shape,
     nonempty,
     pack_phases,
@@ -21,9 +22,9 @@ def pack_anode(
     graphite_vf,
     silicon_radius,
     silicon_vf,
-    size_spread=0.0,
-    min_section=0,
-    rng=None,
+    size_spread,
+    min_section,
+    rng,
 ):
     """A battery-anode-like size³ volume: 0 pore, 1 graphite, 2 silicon.
 
@@ -33,7 +34,6 @@ def pack_anode(
     after graphite. A fraction list sets values at evenly spaced heights from
     z = 0 to z = size - 1. Radii are lognormal with sigma size_spread.
     """
-    rng = np.random.default_rng() if rng is None else rng
     # Both shape libraries are drawn before packing to fix the rng order.
     graphite = graphite_shapes(
         graphite_radius, graphite_aspect, graphite_tilt, size_spread, min_section, rng
@@ -77,10 +77,7 @@ def check_anode(
     size_spread,
     min_section,
 ):
-    if type(size) is not int or size < 1:
-        raise ValueError("size must be a positive integer.")
-    if graphite_radius < 1 or silicon_radius < 1:
-        raise ValueError("radii must be at least one voxel.")
+    check_sizes(size, graphite_radius, silicon_radius)
     if not 0.0 < graphite_aspect <= 1.0:
         raise ValueError("graphite_aspect must be in (0, 1].")
     if not np.isfinite(graphite_tilt) or graphite_tilt < 0:
@@ -106,7 +103,7 @@ def graphite_shapes(radius, aspect, tilt, spread, min_section, rng):
         major = radius * rng.lognormal(0.0, spread)
         axes = np.array((major * aspect, major, major * rng.uniform(*FLAKE_WIDTH)))
         rotation = flake_rotation(tilt, rng)
-        shapes.append(make_shape(axes, rotation, min_section, subvoxel_shift(rng)))
+        shapes.append(make_shape(axes, subvoxel_shift(rng), rotation, min_section))
     return nonempty(shapes, "graphite")
 
 
@@ -114,8 +111,8 @@ def silicon_shapes(radius, spread, min_section, rng):
     shapes = [
         make_shape(
             np.full(3, radius * rng.lognormal(0.0, spread)),
+            subvoxel_shift(rng),
             min_section=min_section,
-            shift=subvoxel_shift(rng),
         )
         for _ in range(SHAPE_LIBRARY)
     ]

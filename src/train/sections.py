@@ -1,29 +1,30 @@
-"""Real crops and section pairs of one step, and random sections of volumes."""
+"""The 2D sections of one training step: real crops, random sections of the
+generated volumes, and the noisy pairs that the critics score."""
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
 from src.rng import randint
 
 
-@dataclass
-class RealCrops:
-    """Real sections of one plane for one step, on the training device."""
+@dataclass(frozen=True)
+class Sections:
+    """Phase fractions [B, K, rows, columns] of one plane, and on the side
+    planes, whose rows are z, the depth [B, rows] of each row."""
 
-    images: torch.Tensor  # [B, K, p, p] phase fractions
-    depths: torch.Tensor | None = None  # [B, p] row depths (side planes)
-    origins: torch.Tensor | None = None  # [B] source row of the crop top
-    extents: torch.Tensor | None = None  # [B] source image heights
+    images: torch.Tensor
+    depths: torch.Tensor | None = None
 
 
-@dataclass
-class Pairs:
-    """Sections (x_t, x_t+1) of one plane, with the depth of their rows."""
+class Pairs(NamedTuple):
+    """Sections (x_t, x_t+1) of one plane, and on the side planes the depth
+    encoding [B, DEPTH_CHANNELS, rows] of their rows."""
 
     previous: torch.Tensor
     current: torch.Tensor
-    depth: torch.Tensor | None = None  # [B, 2F, rows] encoded (side planes)
+    depth: torch.Tensor | None = None
 
 
 def sample_sections(volumes, axis, count, generator):
@@ -33,5 +34,7 @@ def sample_sections(volumes, axis, count, generator):
     batch, size = volumes[0].shape[0], volumes[0].shape[dim]
     choices = randint(batch * size, (count,), generator, volumes[0].device)
     owners = choices // size
-    indices = (owners, slice(None), choices % size)
-    return tuple(volume.movedim(dim, 2)[indices] for volume in volumes), owners
+    sections = tuple(
+        volume.movedim(dim, 2)[owners, :, choices % size] for volume in volumes
+    )
+    return sections, owners

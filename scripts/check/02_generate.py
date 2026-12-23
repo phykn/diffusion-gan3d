@@ -7,18 +7,18 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.check.common import (
-    add_generation_arguments,
+    add_guidance_argument,
+    add_run_arguments,
+    add_view_argument,
     depth_options,
     format_phases,
-    non_negative_int,
-    positive_int,
-    prepare_check,
+    load_api,
     save_results,
-    show_volumes,
     write_json,
 )
+from scripts.check.figures import view_volumes
 from scripts.simul.src.anode import depth_profile
-from src.api import LowResolutionAPI
+from src.cli import non_negative_int, positive_int
 from src.config.io import load_yaml
 from src.console import field, metric, path_field, section, status
 from src.stats.labels import phase_fractions
@@ -57,28 +57,19 @@ def main(argv=None):
         help="YAML file with target fractions over depth (interpolation, points), "
         "or an anode simulation config for its depth fractions.",
     )
-    add_generation_arguments(parser)
+    add_guidance_argument(parser)
+    add_run_arguments(parser, "lr")
+    add_view_argument(parser)
     check_generation(parser.parse_args(argv))
 
 
 def check_generation(args):
     section("LR generation check")
-    settings = prepare_check(args, __file__)
-    api = LowResolutionAPI(args.weight, args.device)
+    api = load_api(args, __file__, "lr")
+    profile = None if args.profile is None else load_profile(args.profile)
     if args.overlap is None:
-        args.overlap = min(settings.overlap, (api.lr_size - 1) // 2)
-    blocks = tuple(args.blocks)
-    options = {
-        "blocks": blocks,
-        "overlap": args.overlap,
-        "seed": args.seed,
-        "guidance": args.guidance,
-        "fractions": args.fractions,
-        **depth_options(args),
-    }
-    if args.profile is not None:
-        options["profile"] = load_profile(args.profile)
-    plan = api.plan(blocks=blocks, overlap=args.overlap)
+        args.overlap = min(api.settings.overlap, (api.lr_size - 1) // 2)
+    plan = api.plan(blocks=args.blocks, overlap=args.overlap)
     field(
         "Plan",
         f"{' × '.join(map(str, plan.tiles_per_axis))} tiles ({plan.tile_count} total), "
@@ -88,7 +79,15 @@ def check_generation(args):
     field("Output", " × ".join(map(str, plan.output_shape)))
     status("Generating")
     started = perf_counter()
-    volume = api.generate(**options)
+    volume = api.generate(
+        blocks=args.blocks,
+        overlap=args.overlap,
+        seed=args.seed,
+        guidance=args.guidance,
+        fractions=args.fractions,
+        profile=profile,
+        **depth_options(args),
+    )
     elapsed = perf_counter() - started
     save_results(volume, args, api.num_phases)
     section("Quality")
@@ -96,16 +95,10 @@ def check_generation(args):
     if args.fractions is not None:
         metric("Target VF", format_phases(args.fractions))
     if plan.tile_count > 1:
-        quality = measure_seams(volume, plan.output_seams, plan.overlap, api.num_phases)
-        metric("Seam TV", format_axes(quality.transition_tv))
-        metric("Seam continuity", format_axes(quality.continuation_delta))
-        report = dataclasses.asdict(quality) | {
-            "seams": [list(axis) for axis in plan.output_seams],
-            "overlap": plan.overlap,
-        }
-        path_field("Seams", write_json(args.out / "seams.json", report))
+        report_seams(volume, plan, api.num_phases, args.out / "seams.json")
     field("Elapsed", f"{elapsed:.1f} s")
-    show_volumes(args, generated=volume)
+    if args.view:
+        view_volumes(generated=volume)
 
 
 def load_profile(path):
@@ -113,6 +106,17 @@ def load_profile(path):
     if spec.get("geometry", {}).get("kind") == "anode":
         return depth_profile(spec["geometry"])
     return spec
+
+
+def report_seams(volume, plan, num_phases, path):
+    quality = measure_seams(volume, plan.output_seams, plan.overlap, num_phases)
+    metric("Seam TV", format_axes(quality.transition_tv))
+    metric("Seam continuity", format_axes(quality.continuation_delta))
+    report = dataclasses.asdict(quality) | {
+        "seams": plan.output_seams,
+        "overlap": plan.overlap,
+    }
+    path_field("Seams", write_json(path, report))
 
 
 def format_axes(values):

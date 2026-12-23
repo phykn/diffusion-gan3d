@@ -1,37 +1,32 @@
-import json
 import sys
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from paper.scripts.common import (
+    SAMPLES,
+    SMOKE_SAMPLES,
     cache_dir,
     cached,
     connectivity,
+    describe_crops,
     describe_volumes,
-    interface_density,
+    make_reference,
     mean_std,
     parse_args,
     read_evaluation,
     real_crops,
     run_generators,
     wall_minutes,
+    write_results,
 )
-from paper.scripts.evaluate_lr import FULL, SMOKE
 from src.api import SuperResolutionAPI
 from src.config.io import shorten_path
-from src.data.resize import downsample
-from src.stats.sections import (
-    label_sections,
-    section_errors,
-    section_statistics,
-)
-from src.train.evaluation import lr_mse
+from src.data.resize import downsample_labels
+from src.stats.volume import lr_mse
 
 DESCRIPTION = (
     "Evaluate one run's SR stage for the paper: HR structure, baselines and LR "
@@ -49,20 +44,13 @@ def main(argv=None):
 
 def evaluate(args):
     run = args.run
-    # The same LR seeds as evaluate_lr.py; the LR inputs come from the LR model
-    # inside the SR export.
-    samples = (SMOKE if args.smoke else FULL).samples
+    samples = SMOKE_SAMPLES if args.smoke else SAMPLES
     api = SuperResolutionAPI(run, args.device)
     config = api.config
-    scale = api.scale
     final, weights = run_generators(run, "sr")
     cache = cache_dir(args.out, run, args.smoke)
-
-    real_labels = label_sections(real_crops(config, config.data.sr_size))
-    noise = section_errors(real_labels[0::2], real_labels[1::2])
-    reference = section_statistics(real_labels)
-    phases = real_labels.shape[1]
-
+    reference = make_reference(real_crops(config, config.data.sr_size))
+    # The LR inputs come from the LR model inside the SR export.
     low = cached(
         cache / "lr.pt",
         args.reuse,
@@ -73,11 +61,10 @@ def evaluate(args):
         "run": shorten_path(run),
         "lr_run": config.source.lr_run,
         "step": final,
-        "training_minutes": wall_minutes(run / "tensorboard"),
-        "real": real_summary(real_labels, noise),
-        "evaluation": read_evaluation(run / "tensorboard"),
+        "training_minutes": wall_minutes(run),
+        "real": real_summary(reference),
+        "evaluation": read_evaluation(run),
         "steps": {},
-        "baselines": {},
     }
     for step, export in sorted(weights.items()):
         volumes = cached(
@@ -86,38 +73,39 @@ def evaluate(args):
             lambda: refine_samples(export, args.device, low),
         )
         print(f"step {step}: {len(volumes)} volumes")
-        results["steps"][str(step)] = volume_summary(
-            volumes, low, reference, phases, noise, full=step == final
+        results["steps"][str(step)] = describe_step(
+            volumes, low, reference, full=step == final
         )
         if step == final:
             high = volumes
-    for name, upsample in (("nearest", upsample_nearest), ("linear", upsample_linear)):
-        baseline = [upsample(v, scale) for v in low]
-        results["baselines"][name] = volume_summary(
-            baseline, low, reference, phases, noise, full=name == "nearest"
-        )
-
+    nearest = [upsample_nearest(volume, api.scale) for volume in low]
+    linear = [upsample_linear(volume, api.scale) for volume in low]
+    results["baselines"] = {
+        "nearest": describe_step(nearest, low, reference, full=True),
+        "linear": describe_step(linear, low, reference, full=False),
+    }
     again = cached(
         cache / f"step{final}-reseed.pt",
         args.reuse,
         lambda: refine_samples(weights[final], args.device, low, RESEED),
     )
-    nearest = [upsample_nearest(v, scale) for v in low]
     results["reseed"] = {
-        "between_seeds": mean_std(
-            [(a != b).float().mean() for a, b in zip(high, again)]
-        ),
-        "from_nearest": mean_std(
-            [(a != b).float().mean() for a, b in zip(high, nearest)]
-        ),
+        "between_seeds": changed_voxels(high, again),
+        "from_nearest": changed_voxels(high, nearest),
     }
-    output = args.out / "sr-results.json"
-    output.write_text(json.dumps(results, indent=2) + "\n")
-    print(f"Results: {output}")
+    write_results(args.out / "sr-results.json", results)
 
 
-def refine_samples(weights, device, volumes, offset=0):
-    model = SuperResolutionAPI(weights, device)
+def real_summary(reference):
+    return describe_crops(reference) | {
+        "size": reference.sections.shape[-1],
+        # Separate regions of each phase per section pixel.
+        "cluster_density": reference.statistics.clusters[0].tolist(),
+    }
+
+
+def refine_samples(export, device, volumes, offset=0):
+    model = SuperResolutionAPI(export, device)
     return [
         model.refine(volume, seed=seed) for seed, volume in enumerate(volumes, offset)
     ]
@@ -135,46 +123,29 @@ def upsample_linear(low, scale):
     return probs[0].argmax(0).to(torch.uint8)
 
 
+def describe_step(volumes, low, reference, full):
+    summary, cluster_density = describe_volumes(volumes, reference)
+    pairs = list(zip(volumes, low, strict=True))
+    summary |= {
+        "cluster_density": cluster_density,
+        "lr_mse": mean_std([lr_mse(high, source) for high, source in pairs]),
+        "lr_agreement": mean_std(
+            [lr_agreement(high, source) for high, source in pairs]
+        ),
+    }
+    return summary | connectivity(volumes) if full else summary
+
+
 def lr_agreement(high, low):
     """Fraction of LR voxels whose majority HR phase is the LR label."""
-    onehot = F.one_hot(high.long(), len(low)).movedim(-1, 0)[None].float()
-    coarse = downsample(onehot, tuple(low.shape[-3:]))[0]
+    coarse = downsample_labels(high, len(low), low.shape[1:])
     return float((coarse.argmax(0) == low.argmax(0)).float().mean())
 
 
-def real_summary(real_labels, noise):
-    labels = real_labels.argmax(1)
-    return {
-        "crops": len(labels),
-        "size": labels.shape[-1],
-        "phase0_fraction": mean_std((labels == 0).float().mean((1, 2))),
-        "interface_density": mean_std(
-            [interface_density(image, (0, 1)) for image in labels]
-        ),
-        "half_split_errors": noise._asdict(),
-        # Separate regions of each phase per section pixel.
-        "cluster_density": section_statistics(real_labels).clusters[0].tolist(),
-    }
-
-
-def volume_summary(volumes, low, reference, phases, noise, full):
-    summary, clusters = describe_volumes(volumes, reference, phases, noise)
-    summary.update(
-        cluster_density=np.mean(clusters, 0).tolist(),
-        lr_mse=mean_std(
-            [lr_mse(high, source) for high, source in zip(volumes, low, strict=True)]
-        ),
-        lr_agreement=mean_std(
-            [
-                lr_agreement(high, source)
-                for high, source in zip(volumes, low, strict=True)
-            ]
-        ),
+def changed_voxels(first, second):
+    return mean_std(
+        [(a != b).float().mean() for a, b in zip(first, second, strict=True)]
     )
-    if not full:
-        return summary
-    summary |= connectivity(volumes)
-    return summary
 
 
 if __name__ == "__main__":

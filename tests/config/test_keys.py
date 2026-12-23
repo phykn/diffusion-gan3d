@@ -3,7 +3,7 @@
 import re
 
 from src.config.io import PROJECT_ROOT
-from src.config.schema import LRConfig, SRConfig, is_section
+from src.config.schema import LRConfig, Settings, SRConfig
 
 ROOTS = ("train.py", "src", "scripts", "paper/scripts", "app/backend")
 
@@ -11,8 +11,9 @@ ROOTS = ("train.py", "src", "scripts", "paper/scripts", "app/backend")
 def _leaf_paths(cls, prefix=()):
     for name, setting in cls.model_fields.items():
         path = (*prefix, name)
-        if is_section(setting):
-            yield from _leaf_paths(setting.annotation, path)
+        kind = setting.annotation
+        if isinstance(kind, type) and issubclass(kind, Settings):
+            yield from _leaf_paths(kind, path)
         else:
             yield ".".join(path)
 

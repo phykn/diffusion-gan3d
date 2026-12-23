@@ -40,6 +40,14 @@ def empty_cache(device):
         torch.mps.empty_cache()
 
 
+def is_out_of_memory(error):
+    """Whether an exception means exhausted memory; MPS raises a plain
+    RuntimeError for it."""
+    return isinstance(
+        error, (MemoryError, torch.OutOfMemoryError)
+    ) or "out of memory" in str(error)
+
+
 def wide_dtype(device):
     return torch.float32 if device.type == "mps" else torch.float64
 

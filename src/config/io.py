@@ -9,18 +9,19 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class _FlowListDumper(yaml.SafeDumper):
-    def represent_list(self, values):
-        return self.represent_sequence("tag:yaml.org,2002:seq", values, flow_style=True)
+    """Keeps lists such as channels: [16, 32] on one line."""
 
-
-_FlowListDumper.add_representer(list, _FlowListDumper.represent_list)
+    def represent_sequence(self, tag, sequence, flow_style=None):
+        return super().represent_sequence(tag, sequence, flow_style=True)
 
 
 def resolve_path(path):
+    """An absolute path; a relative one starts at the project root."""
     return (PROJECT_ROOT / Path(path).expanduser()).resolve()
 
 
 def shorten_path(path):
+    """The path relative to the project root when it lies inside."""
     resolved = resolve_path(path)
     try:
         return resolved.relative_to(PROJECT_ROOT).as_posix()
@@ -43,17 +44,12 @@ def load_yaml(path):
 
 
 def dump_yaml(data):
+    """YAML text with a blank line between the top-level sections."""
     sections = (
         yaml.dump({key: value}, Dumper=_FlowListDumper, sort_keys=False)
         for key, value in to_dict(data).items()
     )
     return "\n".join(sections)
-
-
-def save_yaml(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(dump_yaml(data), encoding="utf-8")
 
 
 def load_generation_settings():

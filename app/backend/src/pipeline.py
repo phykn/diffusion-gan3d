@@ -24,41 +24,16 @@ class HighResolutionPipeline:
     def __init__(self, weights, lr_weights=None, device=None):
         self.sr = SuperResolutionAPI(weights, device, lr_weights=lr_weights)
         self.lr = self.sr.lr
-
-    @property
-    def device(self):
-        return self.lr.device
-
-    @property
-    def num_phases(self):
-        return self.lr.num_phases
-
-    @property
-    def depth_extent(self):
-        return self.lr.config.data.depth_extent
+        self.device = self.lr.device
+        self.num_phases = self.lr.num_phases
+        self.depth_extent = self.lr.config.data.depth_extent
 
     def prepare_image(self, image):
         return self.lr.prepare_image(image)
 
-    def estimate_memory(
-        self,
-        *,
-        blocks=None,
-        shape=None,
-        anchors=(),
-        fractions=None,
-        profile=None,
-        guidance=None,
-    ):
-        low = self.lr.estimate_memory(
-            blocks=blocks,
-            shape=shape,
-            anchors=anchors,
-            fractions=fractions,
-            profile=profile,
-            guidance=guidance,
-            probabilities=True,
-        )
+    def estimate_memory(self, **options):
+        """Memory of both stages for the LR options of LowResolutionAPI."""
+        low = self.lr.estimate_memory(probabilities=True, **options)
         return PipelineEstimate(low, self.sr.estimate_memory(low.shape))
 
     def check_memory(self, estimate):

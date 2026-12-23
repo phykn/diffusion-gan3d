@@ -1,6 +1,8 @@
 <script setup>
 import { computed, ref } from 'vue'
-import { MIN_BLOCKS, PLANES, anchorNote, lrExtent, normalizeBlock, normalizeSeed } from '../input-state.js'
+import {
+  AXIS_NAMES, MIN_BLOCKS, NORMAL, PLANES, anchorNote, lastSection, normalizeBlock, normalizeSeed,
+} from '../input-state.js'
 
 const props = defineProps({
   file: File,
@@ -28,13 +30,8 @@ const emit = defineEmits(['select-file', 'generate'])
 const dragging = ref(false)
 const blockLimit = computed(() => props.health?.max_axis_blocks ?? MIN_BLOCKS)
 const blockNote = computed(() => anchorNote(plane.value, blocks.value))
-const normal = computed(() => ({ xy: 'Z', xz: 'Y', yz: 'X' })[plane.value])
-const atLimit = computed(() => {
-  const model = props.health
-  if (!model) return 0
-  const count = blocks.value[{ xy: 0, xz: 1, yz: 2 }[plane.value]]
-  return lrExtent(count, model.lr_size, model.overlap) - 1
-})
+const normal = computed(() => AXIS_NAMES[NORMAL[plane.value]])
+const atLimit = computed(() => props.health ? lastSection(plane.value, blocks.value, props.health) : 0)
 const phaseNames = computed(() => Array.from({ length: props.health?.num_phases ?? 0 }, (_, phase) =>
   phase === props.health.pore_phase ? `Pore (${phase})` : `Phase ${phase}`))
 const realized = computed(() => phaseNames.value.map((name, phase) => [
@@ -43,7 +40,7 @@ const realized = computed(() => phaseNames.value.map((name, phase) => [
 const tortuosityNote = computed(() => props.tortuosity === 'skipped'
   ? `Pore tortuosity skipped: volumes over ${props.health?.tortuosity_max_voxels?.toLocaleString()} voxels are too slow to solve.`
   : null)
-const tortuosityValues = computed(() => ['Z', 'Y', 'X'].map((name, axis) => {
+const tortuosityValues = computed(() => AXIS_NAMES.map((name, axis) => {
   const value = Array.isArray(props.tortuosity) ? props.tortuosity[axis] : undefined
   return [`τ pore ${name}`, value === Infinity ? '∞' : Number.isFinite(value) ? value.toFixed(3) : '—']
 }))
@@ -118,7 +115,7 @@ function updateBlock(axis, input) {
     <p v-else class="status">Depth follows the crop rows; the extent is the uploaded image height.</p>
     <div class="blocks-control">
       <span>Blocks</span>
-      <label v-for="(name, index) in ['Z', 'Y', 'X']" :key="name">
+      <label v-for="(name, index) in AXIS_NAMES" :key="name">
         <small>{{ name }}</small>
         <input
           :value="blocks[index]"

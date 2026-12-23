@@ -28,7 +28,6 @@ HR_REPORT = {
     "tile_size",
     "overlap",
     "margin",
-    "lr_guidance",
     "lr_phase_fractions",
     "hr_label_phase_fractions",
     "hr_label_coarse_mae",
