@@ -11,7 +11,7 @@ from src.export import STAGE_NAMES
 from src.storage import torch_save
 
 FORMAT = "diffusion-gan3d.train"
-VERSION = 5
+VERSION = 6
 
 
 def save_checkpoint(payload, root, export_payload):
@@ -24,6 +24,14 @@ def save_checkpoint(payload, root, export_payload):
     torch_save(payload, path, overwrite=False)
     torch_save(export_payload, export, overwrite=False)
     complete_checkpoint(path)
+
+
+def remove_checkpoint(root, step):
+    path = root / "checkpoints" / f"step_{step:08d}.pt"
+    # The marker first, so a half-removed checkpoint never counts as complete.
+    path.with_suffix(".complete").unlink(missing_ok=True)
+    path.unlink(missing_ok=True)
+    path.with_name(f"generator_{step:08d}.pt").unlink(missing_ok=True)
 
 
 def complete_checkpoint(path):

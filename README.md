@@ -45,7 +45,7 @@ python scripts/check/04_hr.py --run my-run
 
 `train.py` trains LR, then SR on frozen LR volumes. `--run-dir NAME` writes `NAME-lr` and
 `NAME-sr` and skips a finished stage on rerun. Each `generator.pt` holds the EMA weights
-of the last step; checkpoints keep a copy of every saved step.
+of the last step; `checkpoints/` keeps those of every 2,500th step and of the newest save.
 `python train.py --help` lists the flags; see also
 [Training options](scripts/README.md#training-options) and
 [Save and resume](scripts/README.md#save-and-resume).
@@ -111,6 +111,8 @@ then the state noised back), so anchored generation takes several times longer:
 - `guidance` is the strength of all of them (0 turns them off).
 - `depth_origin` places the top of the volume in the coating, in source pixels from its
   surface (default 0); rows beyond the coating keep the depth of its nearest face.
+  End the volume at the substrate: rows past it also shift the phase fractions just
+  above it.
 
 Set the output with `blocks` or `shape`. Unset `guidance` and `overlap` come from
 [config/generation.yaml](config/generation.yaml). SR tiles at the training size

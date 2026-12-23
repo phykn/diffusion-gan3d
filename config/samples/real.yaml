@@ -64,4 +64,4 @@ sr:
     seed: 0
   lr_bank:
     size: 8
-    refresh_every_steps: 500
+    refresh_every_steps: 10

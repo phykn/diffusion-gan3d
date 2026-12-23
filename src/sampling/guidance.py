@@ -45,11 +45,13 @@ class TileGuide:
                 rms = (error.detach() / self.mask.sum()).sqrt()
                 loss = loss + error / rms.clamp_min(SMALLEST_ERROR)
             if self.target is not None:
-                fractions = (prediction[0] + 1).mul(0.5).mean((-2, -1))
+                rows = inputs["rows"]
+                target = self.target[:, rows]
+                fractions = (prediction[0, :, rows] + 1).mul(0.5).mean((-2, -1))
                 # Per voxel row: the gradient on a voxel is its row's error.
                 area = prediction.shape[-2] * prediction.shape[-1]
-                error = area * (fractions - self.target).square().sum()
-                rms = ((fractions - self.target).detach().square().mean()).sqrt()
+                error = area * (fractions - target).square().sum()
+                rms = ((fractions - target).detach().square().mean()).sqrt()
                 loss = loss + self.noise_level * error / rms.clamp_min(SMALLEST_ERROR)
             (gradient,) = torch.autograd.grad(loss, state)
         return prediction.detach(), gradient * self.strength

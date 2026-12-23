@@ -139,7 +139,8 @@ class Train(Settings):
     real_batch_size: PositiveInt = 8
     volume_batch_size: PositiveInt = 1
     slice_pairs_per_plane: PositiveInt = 16
-    # Export the EMA and log the section score; checkpoint for resume.
+    # Export the EMA, log the section score and checkpoint for resume; only the
+    # checkpoints of every checkpoint_every_steps and the newest one stay.
     export_every_steps: PositiveInt = 500
     checkpoint_every_steps: PositiveInt = 2500
     structure_every_steps: NonNegativeInt = 250
@@ -154,10 +155,12 @@ class SRTrain(Train):
 
 
 class LRBank(Settings):
-    """Frozen LR volumes SR trains on; one is replaced every refresh_every_steps."""
+    """Frozen LR volumes SR trains on; one is replaced every refresh_every_steps.
+    Replaced slowly, the critics memorize them and tell generated sections by
+    their layout and depth, which SR cannot change, instead of by structure."""
 
     size: PositiveInt = 8
-    refresh_every_steps: NonNegativeInt = 500
+    refresh_every_steps: NonNegativeInt = 10
 
 
 class Source(Settings):

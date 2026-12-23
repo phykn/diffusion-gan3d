@@ -152,7 +152,7 @@ def reference_anchors(args, api, parser):
     if count > patch:
         parser.error(f"--count must be at most {patch}.")
     status("Generating reference")
-    reference = api.generate(seed=args.seed)
+    reference = api.generate(seed=args.seed, **depth_options(args))
     sections = reference.movedim(args.axis, 0)
     indices = select_indices(sections.shape[0], count)
     anchors = [

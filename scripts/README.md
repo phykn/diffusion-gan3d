@@ -65,6 +65,8 @@ On macOS, `scripts/commands/train_<sample>.command` (`real`, `anode`, `particles
 the README training steps and checks on double-click in Finder, generating a simulated
 sample's data first if it is missing;
 `STEPS=200 SR_STEPS=200 scripts/commands/train_real.command` makes a short trial.
+When the sample's newest run stopped early, it asks whether to continue that one; the
+continued stage goes to a new `NAME-r2` folder, and SR and the checks follow.
 `--resume` continues one interrupted stage ([Save and resume](#save-and-resume)).
 Adam runs with β1 = 0 and one learning rate `optim.lr` (2e-4) for the generator and
 the critics, as in R3GAN. During the first `train.burn_in_steps` steps (LR 5000, SR
@@ -76,8 +78,15 @@ Both stages train the same way. Each step generates `train.volume_batch_size` vo
 each at the depth of a real side crop, and scores their noisy section pairs
 `(x_t, x_t+1)` with one critic per plane (`xy`, `xz`, `yz`); R1 and R2 are computed on
 every critic update. The generator loss is the mean critic score, real transitions
-(phase-pair statistics of real sections, at `t = 0`), and mirror balance (every `t`);
-SR adds consistency with its LR input. All weights are constant from the first step.
+(phase-pair statistics of real side sections at the same depths, at `t = 0`), and mirror
+balance (every `t`); SR adds consistency with its LR input. All weights are constant
+from the first step.
+
+A crop's center is drawn evenly over the image rows, and a crop that would stick out is
+shifted back inside. So the rows at the surface and the substrate are trained too, and
+many crops sit exactly at the top or bottom. SR trains on a bank of LR volumes and
+replaces one every `lr_bank.refresh_every_steps` steps: with slower replacement the
+critics memorize those few volumes and their depths instead of judging structure.
 Sections are flipped at random in x and y, never in z; SR also flips its LR volumes in
 x and y, and adds Gaussian noise to them, whose level it is told.
 The device is CUDA, then MPS, then CPU unless `--device` is given.
@@ -124,7 +133,8 @@ Depth (z) runs from the coating surface to the substrate. In every `xz` and `yz`
   Miyato & Koyama 2018), which do not see it.
 - Images of one height let generation use it by default (`data.depth_extent`); with
   several heights, give `depth_extent` at generation (`--depth-extent` in the checks).
-  A volume deeper than the coating keeps the depth of its nearest face beyond it.
+  A volume deeper than the coating keeps the depth of its nearest face beyond it; end
+  it at the substrate, since rows past it also shift the fractions just above it.
 
 x and y are treated as statistically homogeneous: only depth enters the model.
 
@@ -145,18 +155,20 @@ x (`X-Tortuosity`), skipped above 256³ voxels.
 - `generator.pt` in the run directory is the inference export: the EMA weights of the
   latest step, refreshed every `train.export_every_steps` and at the last step. An SR
   export also holds the LR export it was trained from.
-- Every `train.checkpoint_every_steps` and at the last step, `checkpoints/` gets
+- With each export, `checkpoints/` gets
   `step_%08d.pt` (full training state, including the critics, random state, and for SR
   the LR export and its LR volumes), `generator_%08d.pt` (EMA weights of that step), and
-  a `step_%08d.complete` marker that resume requires.
-- The first Ctrl+C stops after the current step and saves both; a second stops at once
-  without saving.
+  a `step_%08d.complete` marker that resume requires. Checkpoints at multiples of
+  `train.checkpoint_every_steps` stay; any other is deleted once a newer one is saved.
+- Ctrl+C, a termination request (SIGTERM) and a closed terminal (SIGHUP) stop after the
+  current step and save both; a second Ctrl+C stops at once without saving. On Windows
+  only Ctrl+C does this.
 - Metrics and diagnostics go to `tensorboard/` (`tensorboard --logdir run`), the section
   score of each export as `evaluation/*` ([Section score](#section-score)). `train.yaml`
   holds the full setting of the stage.
 
 ```bash
-python train.py --resume "run/my-run-lr" --steps 30000 --run-dir "run/my-run-2"
+python train.py --resume "run/my-run-lr" --run-dir "run/my-run-2"
 ```
 
 Resume continues the stage the checkpoint belongs to with its saved settings, so it takes
@@ -179,8 +191,8 @@ saved relative to its root. A resume stops if OLD matches no saved paths.
 
 At each export a run scores its EMA weights on `train.evaluation_volumes` volumes
 against 64 fixed real crops per plane. It is logged only; the export is always the last
-step. LR generates unguided volumes from fixed seeds, each at the depth of a real side
-crop; SR refines the first volumes of its initial bank.
+step. Both stages generate unguided volumes from fixed seeds, at depths spread evenly
+over those of the real side crops; SR refines LR volumes made for it when SR starts.
 
 - **Two-point** and **chord-length** errors, as in `structure/<plane>/*`.
 - **Cluster error**: how far each phase's 4-connected clusters per section pixel and

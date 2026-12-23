@@ -21,7 +21,6 @@ from src.export import (
 )
 from src.rng import rand, randint, randn
 from src.sampling.inputs import DepthPlacement, TileInputs
-from src.sampling.memory import check_memory, estimate_memory
 from src.sampling.plan import make_plan
 from src.sampling.sampler import Predictor, TileSampler
 from src.train.core import StepInputs, Trainer
@@ -98,14 +97,7 @@ class SRTrainer(Trainer):
             sampler = TileSampler(Predictor(model, diffusion, cfg, self.device))
             patch = cfg.patch_size
             plan = make_plan((patch,) * 3, patch, model.downsample_factor, 0)
-            estimate = estimate_memory(
-                plan,
-                self.num_phases,
-                cfg.model.generator.channels[0],
-                self.device,
-                probabilities=True,
-            )
-            self._lr_sampling = sampler, plan, estimate
+            self._lr_sampling = sampler, plan
         return self._lr_sampling
 
     def bank_depth(self):
@@ -116,16 +108,16 @@ class SRTrainer(Trainer):
         crop = self.side_samplers[axis].sample(1, generator)
         return float(crop.depth_origins[0]), float(crop.depth_extents[0])
 
-    def bank_volume(self, origin, extent):
-        seed = int(randint(2**62, (), self.random["bank"]))
-        sampler, plan, estimate = self.bank_sampling()
+    def bank_volume(self, origin, extent, seed=None):
+        if seed is None:
+            seed = int(randint(2**62, (), self.random["bank"]))
+        sampler, plan = self.bank_sampling()
         depth = DepthPlacement(self.lr_config, origin, extent)
         return sampler.sample(
             plan,
             seed=seed,
             inputs=TileInputs(self.lr_config, plan, self.device, depth),
             probabilities=True,
-            storage=check_memory(estimate, self.device, "auto"),
         )
 
     def create_bank(self):

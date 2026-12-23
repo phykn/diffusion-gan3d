@@ -62,43 +62,33 @@ class SectionScore:
             # Not from images: their random tie-breaking adds teeth of its own.
             real_teeth.append(section_teeth(plane["images"], axis))
         self.real_teeth = mean_by_direction(real_teeth)
-        # SR scores the first volumes of the initial bank; a resume restores
-        # them, since its bank has been refreshed since.
-        self.inputs = None
+        self.depths = self.spread_depths()
+        # The LR volumes SR refines; a resume restores them.
+        self.low = None
         if state is not None:
-            self.inputs = state["inputs"]
+            self.low = state["low"]
         elif trainer.config.stage == "sr":
-            bank = trainer.bank
-            self.inputs = (
-                bank.volumes[: self.count].clone(),
-                bank.depth_origins[: self.count].clone(),
-                bank.depth_extents[: self.count].clone(),
-            )
+            self.low = [
+                trainer.bank_volume(*depth, seed=index)
+                for index, depth in enumerate(self.depths)
+            ]
 
     def state_dict(self):
-        return {"inputs": self.inputs}
+        return {"low": self.low}
 
-    def depths(self):
-        """The depth (origin, extent) of each scored volume, cycling over the
-        side crops."""
-        if self.inputs is not None:
-            _, origins, extents = self.inputs
-            return [
-                (float(origins[i % len(origins)]), float(extents[i % len(origins)]))
-                for i in range(self.count)
-            ]
-        axes = [axis for axis in self.reference if axis != 0]
-        depths = []
-        for index in range(self.count):
-            plane = self.reference[axes[index % len(axes)]]
-            crop = index // len(axes) % REFERENCE_CROPS
-            depths.append(
-                (
-                    float(plane["depth_origins"][crop]),
-                    float(plane["depth_extents"][crop]),
-                )
-            )
-        return depths
+    def spread_depths(self):
+        """The depth (origin, extent) of each scored volume, evenly spread over
+        those of the side crops: a few random ones often crowd at one end."""
+        depths = sorted(
+            (float(origin), float(extent))
+            for axis, plane in self.reference.items()
+            if axis != 0
+            for origin, extent in zip(plane["depth_origins"], plane["depth_extents"])
+        )
+        return [
+            depths[(2 * index + 1) * len(depths) // (2 * self.count)]
+            for index in range(self.count)
+        ]
 
     @torch.no_grad()
     def __call__(self, trainer):
@@ -108,17 +98,15 @@ class SectionScore:
         patch = config.patch_size
         predictor = Predictor(trainer.ema, trainer.diffusion, config, trainer.device)
         sampler = TileSampler(predictor)
-        if self.inputs is None:
+        if self.low is None:
             margin = trainer.ema.downsample_factor
         else:
             margin = choose_sr_margin(config.data.scale)
         plan = make_plan((patch,) * 3, patch, margin, 0)
         volumes, errors = [], []
-        for index, (origin, extent) in enumerate(self.depths()):
+        for index, (origin, extent) in enumerate(self.depths):
             depth = DepthPlacement(config, origin, extent)
-            low = None
-            if self.inputs is not None:
-                low = self.inputs[0][index % len(self.inputs[0])]
+            low = None if self.low is None else self.low[index]
             inputs = TileInputs(config, plan, trainer.device, depth, low=low)
             volume = sampler.sample(plan, seed=index, inputs=inputs)
             volumes.append(volume)

@@ -58,6 +58,26 @@ def test_each_z_tile_gets_the_depth_of_its_rows(tiny_api, monkeypatch):
         torch.testing.assert_close(result["depth"], expected)
 
 
+def test_the_denoiser_reads_no_margin_rows_beyond_the_coating(tiny_api, monkeypatch):
+    model, rows = tiny_api.predictor.model, []
+    predict = model.predict_logits
+
+    def recorded(noisy, *args, **inputs):
+        rows.append(noisy.shape[2])
+        return predict(noisy, *args, **inputs)
+
+    monkeypatch.setattr(model, "predict_logits", recorded)
+    patch, margin = tiny_api.lr_size, tiny_api.margin
+    height = patch * tiny_api.pixels_per_voxel
+    extent = 3 * height
+    voxel = tiny_api.pixels_per_voxel
+    # One voxel inside the surface, part of the margin still lies beyond it.
+    for origin, margins in ((0.0, 1), (voxel, 1), (height, 2), (2 * height, 1)):
+        rows.clear()
+        tiny_api.generate(seed=0, depth_origin=origin, depth_extent=extent)
+        assert set(rows) == {patch + margins * margin}
+
+
 def test_depth_beyond_the_coating_is_held_at_its_face(tiny_api):
     # A volume deeper than the coating is allowed: its rows clamp to +1.
     extent = tiny_api.config.data.depth_extent

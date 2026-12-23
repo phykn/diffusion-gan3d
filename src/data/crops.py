@@ -38,7 +38,11 @@ class CropSampler:
         for pick in picks:
             image = images[pick]
             height, width = image.shape
-            top = self._draw(height - size + 1, generator)
+            # The crop's centre is uniform over the rows, then the crop is moved
+            # inside. Uniform tops would nearly skip the rows at the surface and
+            # the substrate: of 256 rows, the first in 1 of 129 crops.
+            top = self._draw(height + 1, generator) - size // 2
+            top = min(max(top, 0), height - size)
             left = self._draw(width - size + 1, generator)
             crops.append(image[top : top + size, left : left + size])
             top_rows.append(float(top))

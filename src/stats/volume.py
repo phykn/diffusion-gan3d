@@ -33,7 +33,9 @@ def tortuosity(volume, phase, axis, device):
         return math.inf
     conductive = conductive.astype(np.uint8)
     solver = tau.Solver(conductive, device=str(torch.device(device)))
-    solver.solve(verbose=False, conv_crit=1e-3)
+    # An ordinary volume takes a few hundred iterations, a nearly blocked one more
+    # than the solver's default limit of 10,000.
+    solver.solve(iter_limit=50_000, verbose=False, conv_crit=1e-3)
     if not solver.converged:
         raise RuntimeError("tortuosity solver did not converge.")
     result = float(np.asarray(solver.tau).reshape(-1)[0])

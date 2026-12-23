@@ -20,7 +20,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "sample",
         nargs="?",
-        help="Name in config/samples/ or a sample YAML path (default: default).",
+        help="Name in config/samples/ or a sample YAML path (default: real).",
     )
     parser.add_argument(
         "--show",

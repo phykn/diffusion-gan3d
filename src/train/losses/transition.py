@@ -11,9 +11,9 @@ def real_transition_loss(real, fake, max_gap, real_depths, fake_depths):
     """Match the phase-pair tables of real and generated sections at equal
     in-plane separations, per direction and gap.
 
-    real, fake: {axis: [B, K, rows, columns]} sections. Side planes (their
-    rows are z) carry depths {axis: [B, rows]} and are compared row by row
-    against the real rows at overlapping depths; xy sections over all rows.
+    real, fake: {axis: [B, K, rows, columns]} sections of the side planes,
+    whose rows are z, with their depths {axis: [B, rows]}. Each generated row
+    is compared with the real rows at overlapping depths.
     """
     zero = next(iter(fake.values())).sum(dtype=torch.float32) * 0.0
     groups = {}
@@ -26,19 +26,14 @@ def real_transition_loss(real, fake, max_gap, real_depths, fake_depths):
                     with torch.no_grad():
                         target = section_pairs(observed, dim, gap)
                     predicted = section_pairs(generated, dim, gap)
-                    if axis in fake_depths:
-                        error, count = match_depth(
-                            target,
-                            predicted,
-                            real_depths[axis],
-                            fake_depths[axis],
-                            dim,
-                            gap,
-                        )
-                    else:
-                        difference = target.mean((0, 1)) - predicted.mean((0, 1))
-                        error = 0.5 * difference.abs().sum()
-                        count = error.new_ones(())
+                    error, count = match_depth(
+                        target,
+                        predicted,
+                        real_depths[axis],
+                        fake_depths[axis],
+                        dim,
+                        gap,
+                    )
                     groups.setdefault((direction, gap), []).append((error, count))
         losses, diagnostics = [], {}
         for (direction, gap), values in groups.items():

@@ -57,6 +57,15 @@ def test_resume_matches_an_unbroken_run(tiny_configs, tmp_path):
         assert before[tag] | after[tag] == expected[tag], tag
 
 
+def test_only_kept_steps_and_the_newest_stay(tiny_configs, tmp_path):
+    config = _config(tiny_configs["lr"], 5, **{"train.checkpoint_every_steps": 2})
+    run = train_stage(config, "cpu", tmp_path / "rolling")
+    folder = run / "checkpoints"
+    for pattern in ("step_*.pt", "step_*.complete", "generator_*.pt"):
+        steps = sorted(int(path.stem[-8:]) for path in folder.glob(pattern))
+        assert steps == [2, 4, 5], pattern
+
+
 def test_incomplete_steps_are_skipped(tiny_lr_run, tmp_path):
     copy = Path(shutil.copytree(tiny_lr_run, tmp_path / "copy"))
     last = resolve_checkpoint(copy)
@@ -142,11 +151,15 @@ def test_lr_resume_prints_the_sr_command(tiny_lr_run, tmp_path, capsys):
 
 
 def _start(tiny_sample, run):
+    # Only the stop itself may save.
+    sample = run.with_suffix(".yaml")
+    text = tiny_sample.read_text(encoding="utf-8")
+    sample.write_text(text.replace("_every_steps: 1", "_every_steps: 100000"))
     process = subprocess.Popen(
         [
             sys.executable,
             "train.py",
-            str(tiny_sample),
+            str(sample),
             "--run-dir",
             str(run),
             "--steps",
@@ -167,10 +180,11 @@ def _start(tiny_sample, run):
     return process
 
 
-def test_one_interrupt_saves_and_stops(tiny_sample, tmp_path):
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_one_stop_signal_saves_and_stops(tiny_sample, tmp_path, name):
     run = tmp_path / "stop"
     process = _start(tiny_sample, run)
-    process.send_signal(signal.SIGINT)
+    process.send_signal(getattr(signal, name))
     output = process.communicate(timeout=120)[0].decode()
     assert process.returncode == 130, output
     lr = run.with_name("stop-lr")

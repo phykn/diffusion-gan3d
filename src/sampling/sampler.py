@@ -21,12 +21,17 @@ class Predictor:
         self.latent_channels = LATENT_CHANNELS
         self.amp = gpu_amp(device)
 
-    def __call__(self, noisy, time, latent, **inputs):
+    def __call__(self, noisy, time, latent, rows, **inputs):
+        """The clean prediction of the z `rows` of a tile; zero in the others."""
         with torch.autocast(
             device_type=self.device.type, dtype=torch.float16, enabled=self.amp
         ):
-            logits = self.model.predict_logits(noisy, time, latent, **inputs)
-        return Denoiser3D.decode(logits.float())
+            logits = self.model.predict_logits(
+                noisy[:, :, rows], time, latent, **inputs
+            )
+        prediction = torch.zeros_like(noisy, dtype=torch.float32)
+        prediction[:, :, rows] = Denoiser3D.decode(logits.float())
+        return prediction
 
 
 class _BlendSlab:

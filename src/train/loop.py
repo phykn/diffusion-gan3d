@@ -1,5 +1,6 @@
+import os
 import signal
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from threading import Event, current_thread, main_thread
 
 from torch.utils.tensorboard import SummaryWriter
@@ -10,7 +11,7 @@ from src.config.build import to_dict
 from src.config.io import save_yaml
 from src.console import paint, warning
 from src.export import write_export
-from src.train.checkpoint import FORMAT, VERSION, save_checkpoint
+from src.train.checkpoint import FORMAT, VERSION, remove_checkpoint, save_checkpoint
 from src.train.evaluation import SectionScore
 from src.train.metrics import write_metrics
 
@@ -18,7 +19,8 @@ DONE = ".done"
 
 
 class TrainingRun:
-    """One stage's step loop in its run folder; Ctrl+C saves at a step boundary.
+    """One stage's step loop in its run folder; a stop signal saves at a step
+    boundary.
 
     generator.pt always holds the last EMA weights; checkpoints keep the
     training state and a copy of the EMA weights of their step.
@@ -45,7 +47,7 @@ class TrainingRun:
         self.root.mkdir(parents=True, exist_ok=False)
         save_yaml(self.root / "train.yaml", config)
         with (
-            deferred_sigint() as stop,
+            deferred_stop() as stop,
             SummaryWriter(self.root / "tensorboard") as writer,
             tqdm(
                 range(start, total),
@@ -75,22 +77,24 @@ class TrainingRun:
                         self.archive()
                     self.save_weights()
                 raise
-        (self.root / DONE).touch()
         return self.root
 
     def save(self, done, writer):
-        """Export and score every export_every_steps; checkpoint every
-        checkpoint_every_steps; both at the last step."""
+        """Checkpoint, export and score every export_every_steps and at the last
+        step."""
         train = self.trainer.config.train
         last = done == train.total_steps
         export = last or done % train.export_every_steps == 0
-        if export:
-            self.score(done, writer)
-            writer.flush()
-        if last or done % train.checkpoint_every_steps == 0:
+        if export or done % train.checkpoint_every_steps == 0:
             self.archive()
         if export:
             self.save_weights()
+            if last:
+                (self.root / DONE).touch()
+            # Last, since a kill during the half minute it takes in SR would
+            # otherwise lose the steps since the previous export.
+            self.score(done, writer)
+            writer.flush()
 
     def score(self, step, writer):
         scores = self.evaluate(self.trainer)
@@ -110,6 +114,8 @@ class TrainingRun:
         tqdm.write(paint(line, "dim"))
 
     def archive(self):
+        """Save a checkpoint; those of every checkpoint_every_steps and the
+        newest one stay."""
         trainer = self.trainer
         payload = {
             "format": FORMAT,
@@ -122,7 +128,10 @@ class TrainingRun:
             "evaluation": self.evaluate.state_dict(),
         }
         save_checkpoint(payload, self.root, self.current_export())
-        self.archived_step = trainer.completed_steps
+        previous, self.archived_step = self.archived_step, trainer.completed_steps
+        # Only after the new one is complete, so a crash always leaves one.
+        if previous and previous % trainer.config.train.checkpoint_every_steps:
+            remove_checkpoint(self.root, previous)
 
     def save_weights(self):
         write_export(self.root / "generator.pt", self.current_export())
@@ -133,21 +142,45 @@ class TrainingRun:
 
 
 @contextmanager
-def deferred_sigint():
-    """Let the current step finish on Ctrl+C; a second one stops at once."""
+def deferred_stop():
+    """Let the current step finish on Ctrl+C, a termination request or a closed
+    terminal; a second Ctrl+C stops at once."""
     requested = Event()
 
-    def interrupt(*_):
-        if requested.is_set():
+    def stop(number, _):
+        if number == signal.SIGINT and requested.is_set():
             raise KeyboardInterrupt
+        if not requested.is_set():
+            again = (
+                "; press Ctrl+C again to stop now" if number == signal.SIGINT else ""
+            )
+            with suppress(OSError):
+                warning(f"Stopping after the current step{again}.")
+        if number != signal.SIGINT:
+            # The terminal or parent may be gone, and writing to it would fail
+            # before the checkpoint is saved.
+            silence_output()
         requested.set()
-        warning("Stopping after the current step; press Ctrl+C again to stop now.")
 
-    in_main_thread = current_thread() is main_thread()
-    if in_main_thread:
-        previous = signal.signal(signal.SIGINT, interrupt)
+    names = ("SIGINT", "SIGTERM", "SIGHUP")  # Windows has no SIGHUP.
+    numbers = [getattr(signal, name) for name in names if hasattr(signal, name)]
+    previous = {}
+    if current_thread() is main_thread():
+        for number in numbers:
+            previous[number] = signal.signal(number, stop)
+        hangup = getattr(signal, "SIGHUP", None)
+        if previous.get(hangup) == signal.SIG_IGN:
+            # Started with nohup, which must outlive its terminal.
+            signal.signal(hangup, previous.pop(hangup))
     try:
         yield requested
     finally:
-        if in_main_thread:
-            signal.signal(signal.SIGINT, previous)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def silence_output():
+    null = os.open(os.devnull, os.O_WRONLY)
+    for descriptor in (1, 2):
+        os.dup2(null, descriptor)
+    os.close(null)

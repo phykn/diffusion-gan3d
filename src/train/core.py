@@ -373,13 +373,14 @@ class Trainer:
 
     def real_transition_term(self, inputs, clean_probs):
         """Real transitions of the clean prediction, at transition 0 only:
-        there the prediction is the sample."""
+        there the prediction is the sample. Side planes only: the depth of a
+        real xy section is unknown, and its phase fractions depend on it."""
         weight = self.config.loss.real_transition
         if not (weight > 0 and inputs.transition == 0):
             return None, {}
         real, fake, real_depths, fake_depths = {}, {}, {}, {}
         count = self.config.train.slice_pairs_per_plane
-        for axis in self.axes:
+        for axis in self.side_axes:
             crops = inputs.real[axis]
             real[axis] = crops.images
             # Unflipped sections, so directions keep their meaning.
@@ -387,9 +388,8 @@ class Trainer:
                 (clean_probs,), axis, count, self.random["pairs"]
             )
             fake[axis] = sections
-            if axis != 0:
-                real_depths[axis] = crops.depths
-                fake_depths[axis] = inputs.depths[owners]
+            real_depths[axis] = crops.depths
+            fake_depths[axis] = inputs.depths[owners]
         value, metrics = real_transition_loss(
             real, fake, TRANSITION_MAX_GAP, real_depths, fake_depths
         )
