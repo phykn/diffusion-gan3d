@@ -49,6 +49,8 @@ LOGIT_WINDOW = 200
 # Degrees of freedom of the 95% intervals: the fewest that four volumes on each
 # side allow, so the intervals are conservative.
 HELDOUT_FREEDOM = 3
+PANEL_LETTERS = "abcdefgh"
+POINT_STYLE = {"fmt": "o", "ms": 6, "capsize": 3}
 ANODE_PHASES = ("Pore", "Graphite", "Silicon")
 PHASE_NAMES = {
     "anode": ANODE_PHASES,
@@ -150,7 +152,7 @@ def render_anchor(anchor, external, path):
 
 def show_anchor_example(panels, external):
     """The external anchor inside a volume and the sections beyond it."""
-    row = next(r for r in external["rows"] if r["seed"] == 0 and r["index"] != 0)
+    row = next(r for r in external["rows"] if r["seed"] == 0)
     index, anchored = row["index"], row["anchored"]
     sections = [
         ("(a) Supplied section", external["plane"]),
@@ -221,7 +223,7 @@ def render_sr(root, out):
     results, run, cache = read_results(root, "sr")
     config = load_config(run)
     low = torch.load(cache / "lr.pt", weights_only=True)[0]
-    high = torch.load(cache / f"step{results['step']}.pt", weights_only=True)[0]
+    high = torch.load(cache / "hr.pt", weights_only=True)[0]
     render_training(
         results["evaluation"],
         (
@@ -441,75 +443,68 @@ def render_tortuosity(root, names, path):
         1, len(names) + 1, figsize=(4 * len(names) + 4, 3.7), squeeze=False
     )
     *value_panels, error_panel = panels[0]
-    ticks = np.arange(len(AXIS_NAMES))
-    reach = stats.t.ppf(0.975, HELDOUT_FREEDOM)
+    errors = {}
     for number, (panel, name) in enumerate(zip(value_panels, names, strict=True)):
         results = read_results(root, name)[0]
         heldout = json.loads(heldout_path(root, name).read_text(encoding="utf-8"))
-        truth = heldout["heldout"]
-        taus = results["sr"]["tortuosity_phase0"]
-        groups = (
-            ("Held-out", [truth[f"tortuosity_{axis}"] for axis in AXIS_NAMES], INK),
-            (
-                "Training",
-                [taus[axis]["real_values"] for axis in AXIS_NAMES],
-                "#9ca3af",
-            ),
-        )
-        for shift, (label, values, color) in zip((-0.22, 0), groups):
-            for tick, points in zip(ticks, values, strict=True):
-                panel.plot(
-                    np.full(len(points), tick + shift),
-                    points,
-                    "o",
-                    ms=5,
-                    mfc="none",
-                    color=color,
-                    label=label if tick == 0 else None,
-                )
-        generated = [taus[axis]["generated"] for axis in AXIS_NAMES]
-        panel.errorbar(
-            ticks + 0.22,
-            [value["mean"] for value in generated],
-            [value["std"] for value in generated],
-            fmt="o",
-            ms=6,
-            capsize=3,
-            color=SERIES[0],
-            label="Generated",
-        )
-        bruggeman = np.mean(truth["fraction_0"]) ** -0.5
-        panel.axhline(bruggeman, color=MUTED, lw=1, ls="--", label="Bruggeman")
-        panel.set_xticks(ticks, AXIS_NAMES)
-        letter = "abcdefgh"[number]
-        ylabel = "Pore tortuosity factor" if number == 0 else None
-        label_panel(panel, f"({letter}) {name}", "Axis", ylabel, legend=number == 0)
-
-        offset = (number - (len(names) - 1) / 2) * 0.24
-        errors = [heldout["tortuosity_error"][axis]["sr"] for axis in AXIS_NAMES]
-        error_panel.errorbar(
-            ticks + offset,
-            [error["error_percent"] for error in errors],
-            [reach * error["error_sem"] for error in errors],
-            fmt="o",
-            ms=6,
-            capsize=3,
-            color=SERIES[number],
-            label=name,
-        )
-    error_panel.axhspan(-5, 5, color="#e5e7eb", alpha=0.6, lw=0)
-    error_panel.axhline(0, color=MUTED, lw=1)
-    error_panel.set_ylim(-8, 8)
-    error_panel.set_xticks(ticks, AXIS_NAMES)
-    label_panel(
-        error_panel,
-        f"({'abcdefgh'[len(names)]}) Error against held-out",
-        "Axis",
-        "Error (%)",
-        legend=True,
-    )
+        errors[name] = heldout["tortuosity_error"]
+        first = number == 0
+        plot_tortuosity(panel, results["sr"]["tortuosity_phase0"], heldout["heldout"])
+        ylabel = "Pore tortuosity factor" if first else None
+        title = f"({PANEL_LETTERS[number]}) {name}"
+        label_panel(panel, title, "Axis", ylabel, legend=first)
+    plot_errors(error_panel, errors)
+    title = f"({PANEL_LETTERS[len(names)]}) Error against held-out"
+    label_panel(error_panel, title, "Axis", "Error (%)", legend=True)
     figure.tight_layout(w_pad=1.5)
     save(figure, path)
+
+
+def plot_tortuosity(panel, generated, heldout):
+    """Every real volume, the generated mean and the porosity-only estimate."""
+    ticks = np.arange(len(AXIS_NAMES))
+    held = [heldout[f"tortuosity_{axis}"] for axis in AXIS_NAMES]
+    training = [generated[axis]["real_values"] for axis in AXIS_NAMES]
+    for shift, label, values, color in (
+        (-0.22, "Held-out", held, INK),
+        (0, "Training", training, "#9ca3af"),
+    ):
+        positions = np.repeat(ticks + shift, [len(points) for points in values])
+        points = np.concatenate(values)
+        panel.plot(positions, points, "o", ms=5, mfc="none", color=color, label=label)
+    summaries = [generated[axis]["generated"] for axis in AXIS_NAMES]
+    panel.errorbar(
+        ticks + 0.22,
+        [summary["mean"] for summary in summaries],
+        [summary["std"] for summary in summaries],
+        color=SERIES[0],
+        label="Generated",
+        **POINT_STYLE,
+    )
+    bruggeman = np.mean(heldout["fraction_0"]) ** -0.5
+    panel.axhline(bruggeman, color=MUTED, lw=1, ls="--", label="Bruggeman")
+    panel.set_xticks(ticks, AXIS_NAMES)
+
+
+def plot_errors(panel, errors):
+    """The error of each sample with its 95% confidence interval."""
+    ticks = np.arange(len(AXIS_NAMES))
+    reach = stats.t.ppf(0.975, HELDOUT_FREEDOM)
+    for number, (name, by_axis) in enumerate(errors.items()):
+        offset = (number - (len(errors) - 1) / 2) * 0.24
+        rows = [by_axis[axis]["sr"] for axis in AXIS_NAMES]
+        panel.errorbar(
+            ticks + offset,
+            [row["error_percent"] for row in rows],
+            [reach * row["error_sem"] for row in rows],
+            color=SERIES[number],
+            label=name,
+            **POINT_STYLE,
+        )
+    panel.axhspan(-5, 5, color="#e5e7eb", alpha=0.6, lw=0)
+    panel.axhline(0, color=MUTED, lw=1)
+    panel.set_ylim(-8, 8)
+    panel.set_xticks(ticks, AXIS_NAMES)
 
 
 if __name__ == "__main__":

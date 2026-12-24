@@ -10,16 +10,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from paper.scripts.common import (
     cache_dir,
     cached,
-    interface_density,
     mean_std,
     parse_args,
-    tilt_summary,
+    pore_tortuosity,
     wall_minutes,
     write_results,
 )
-from paper.scripts.evaluate_sr import lr_agreement, upsample_linear, upsample_nearest
+from paper.scripts.evaluate_sr import upsample_linear, upsample_nearest
 from src.api import SuperResolutionAPI
-from src.axes import AXES, AXIS_NAMES, PLANES, PORE_PHASE, SIDE_PLANES
+from src.axes import AXES, AXIS_NAMES, PLANES
 from src.config.io import resolve_path, shorten_path
 from src.data.phases import encode_phases
 from src.data.resize import downsample
@@ -29,12 +28,6 @@ from src.stats.sections import (
     pick_sections,
     section_statistics,
     structure_score,
-)
-from src.stats.volume import (
-    component_slopes,
-    spanning_fractions,
-    tilt_balance,
-    tortuosity,
 )
 from src.storage import load_volume
 
@@ -52,7 +45,6 @@ DESCRIPTION = (
 SAMPLES = 8
 HR_SAMPLES = 4
 SMOKE_SAMPLES = 2
-GRAPHITE = 1
 DEPTH_BANDS = 8
 
 
@@ -107,12 +99,7 @@ def evaluate(args):
         "real_volumes": len(real),
         "source_pixels_per_lr_voxel": data.scale,
         "lr": compare_volumes(low, real_low, phases),
-        "sr": compare_volumes(high, real, phases)
-        | {
-            "lr_agreement": mean_std(
-                [lr_agreement(*pair) for pair in zip(high, refined, strict=True)]
-            )
-        },
+        "sr": compare_volumes(high, real, phases),
         "baselines": {
             "nearest": compare_volumes(nearest, real, phases),
             "linear": compare_volumes(linear, real, phases, full=False),
@@ -162,7 +149,6 @@ def compare_volumes(volumes, real, phases, full=True):
         "samples": len(volumes),
         "shape": list(volumes[0].shape),
         "sections": compare_planes(volumes, real, phases),
-        "interface_density": compare(lambda volume: interface_density(volume, AXES)),
         "phase_fractions": per_phase(
             compare, lambda volume, phase: (volume == phase).float().mean()
         ),
@@ -171,24 +157,12 @@ def compare_volumes(volumes, real, phases, full=True):
     if not full:
         return result
     return result | {
-        "percolation": per_phase(
-            compare_axes,
-            lambda volume, phase: spanning_fractions((volume == phase).numpy()),
-        ),
-        "tortuosity_phase0": compare_axes(
-            lambda volume: [
-                tortuosity(volume, PORE_PHASE, axis, device="cpu") for axis in AXES
-            ]
-        ),
+        "tortuosity_phase0": compare_axes(pore_tortuosity),
         "chord_mean": per_phase(
             compare_axes,
             lambda volume, phase: [mean_chord(volume, phase, axis) for axis in AXES],
         ),
         "largest_component": per_phase(compare, largest_component),
-        "tilt_phase1": {
-            "generated": describe_tilt(volumes),
-            "real": describe_tilt(real),
-        },
     }
 
 
@@ -217,16 +191,8 @@ def compare_planes(volumes, real, phases):
             "real_split": split._asdict(),
             "structure": structure_score(errors, split),
         }
-
-    def mean_score(names):
-        return float(np.mean([planes[name]["structure"] for name in names]))
-
-    return {
-        "planes": planes,
-        "structure": mean_score(PLANES),
-        "structure_xy": planes["xy"]["structure"],
-        "structure_side": mean_score(SIDE_PLANES),
-    }
+    structure = float(np.mean([plane["structure"] for plane in planes.values()]))
+    return {"planes": planes, "structure": structure}
 
 
 def compare_profiles(volumes, real, phases):
@@ -250,7 +216,6 @@ def compare_profiles(volumes, real, phases):
         "generated": fake.mean(0).tolist(),
         "generated_std": fake.std(0, ddof=1).tolist(),
         "real": true.mean(0).tolist(),
-        "mean_abs_error": np.abs(fake.mean(0) - true.mean(0)).mean(1).tolist(),
         "bands": {
             "generated": bands.mean(0).tolist(),
             "generated_std": bands.std(0, ddof=1).tolist(),
@@ -274,22 +239,6 @@ def largest_component(volume, phase):
         return 0.0
     sizes = np.bincount(components.ravel())[1:]
     return float(sizes.max() / sizes.sum())
-
-
-def describe_tilt(volumes):
-    labels = [volume.numpy() for volume in volumes]
-    single = [tilt_balance([volume], GRAPHITE) for volume in labels]
-    slopes = [component_slopes(volume, GRAPHITE) for volume in labels]
-    return {
-        name: tilt_summary(stats)
-        | {
-            "mean_abs": float(
-                np.abs(np.concatenate([values[name] for values in slopes])).mean()
-            ),
-            "per_volume": [balance[name]["balance"] for balance in single],
-        }
-        for name, stats in tilt_balance(labels, GRAPHITE).items()
-    }
 
 
 if __name__ == "__main__":

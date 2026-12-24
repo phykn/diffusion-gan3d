@@ -19,7 +19,6 @@ from src.config.io import PROJECT_ROOT, load_yaml, resolve_path
 from src.data.images import list_images, read_labels
 from src.data.phases import encode_phases
 from src.data.resize import resize_phases
-from src.export import read_export
 from src.stats.sections import (
     SectionErrors,
     SectionStatistics,
@@ -30,14 +29,14 @@ from src.stats.sections import (
     section_statistics,
     structure_score,
 )
-from src.stats.volume import spanning_fractions, tortuosity
+from src.stats.volume import tortuosity
 from src.storage import torch_save
 
 # Independent of the training evaluation's reference crops (seed 0), so the
 # evaluation here does not reuse the crops logged during training.
 REAL_SEED = 1
 REAL_CROPS = 128
-# LR volumes per step; SR refines the volumes of the same LR seeds.
+# Generated volumes of the micrograph.
 SAMPLES = 16
 SMOKE_SAMPLES = 2
 
@@ -120,16 +119,6 @@ def write_results(path, results):
 
 def load_config(run):
     return build_config(load_yaml(run / "train.yaml"))
-
-
-def run_generators(run, stage):
-    """The run's exported step and its EMA exports by step: the archived
-    checkpoints and generator.pt, the last EMA."""
-    final = run / "generator.pt"
-    step = int(read_export(final, stage)["step"])
-    paths = sorted((run / "checkpoints").glob("generator_*.pt"))
-    exports = {int(path.stem.split("_")[1]): path for path in paths}
-    return step, exports | {step: final}
 
 
 def read_metrics(run):
@@ -223,17 +212,15 @@ def describe_crops(reference):
 
 
 def describe_volumes(volumes, reference):
-    """The summary of generated volumes against the reference, and the separate
-    regions of each phase per section pixel."""
+    """The summary of generated volumes against the reference."""
     phases = reference.sections.shape[1]
-    planes, scores, clusters = {}, [], []
+    planes, scores = {}, []
     for axis, plane in enumerate(PLANES):
         generated = section_statistics(pick_sections(volumes, axis, phases))
         errors = compare_sections(reference.statistics, generated)
         planes[plane] = errors._asdict()
         scores.append(structure_score(errors, reference.noise))
-        clusters.append(generated.clusters[0])
-    summary = {
+    return {
         "samples": len(volumes),
         "planes": planes,
         "structure": float(np.mean(scores)),
@@ -244,33 +231,19 @@ def describe_volumes(volumes, reference):
             [interface_density(volume, AXES) for volume in volumes]
         ),
     }
-    return summary, np.mean(clusters, 0).tolist()
 
 
-def connectivity(volumes):
-    """Percolation of both phases and tortuosity of the pores along every axis."""
-    percolation = {
-        f"percolation_phase{phase}": [
-            spanning_fractions((volume == phase).numpy()) for volume in volumes
-        ]
-        for phase in (0, 1)
-    }
-    taus = [
-        [tortuosity(volume, PORE_PHASE, axis, device="cpu") for axis in AXES]
-        for volume in volumes
-    ]
+def pore_tortuosity(volume):
+    """One value per axis."""
+    return [tortuosity(volume, PORE_PHASE, axis, device="cpu") for axis in AXES]
+
+
+def by_axis(rows):
+    """mean_std per axis of rows with one value per axis."""
+    columns = zip(*rows, strict=True)
     return {
-        key: {
-            name: mean_std(column)
-            for name, column in zip(AXIS_NAMES, np.transpose(values), strict=True)
-        }
-        for key, values in (percolation | {"tortuosity_phase0": taus}).items()
+        name: mean_std(column) for name, column in zip(AXIS_NAMES, columns, strict=True)
     }
-
-
-def tilt_summary(stats):
-    """The figures of a tilt_balance entry that the paper reports."""
-    return {key: stats[key] for key in ("count", "balance", "mean", "sem")}
 
 
 def interface_density(labels, axes):

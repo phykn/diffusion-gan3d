@@ -13,16 +13,16 @@ from paper.scripts.common import (
     cache_dir,
     load_config,
     mean_std,
+    pore_tortuosity,
     write_results,
 )
 from paper.scripts.evaluate_simulated import largest_component, mean_chord
-from src.axes import AXES, AXIS_NAMES, PLANES, PORE_PHASE
+from src.axes import AXES, AXIS_NAMES, PLANES
 from src.cli import add_device_argument
 from src.config.io import resolve_path
 from src.data.images import load_images
 from src.data.phases import encode_phases
 from src.device import check_device
-from src.stats.volume import tortuosity
 from src.storage import load_volume
 
 DESCRIPTION = (
@@ -32,6 +32,7 @@ DESCRIPTION = (
     "best-matching training section resembles a section. Writes "
     "<sample>-heldout.json beside the result."
 )
+# Evenly spaced sections of each volume compared with the training sections.
 SECTIONS_PER_PLANE = 8
 
 
@@ -91,8 +92,8 @@ def evaluate(results, folder, device):
 
 def describe(volume, phases):
     row = {
-        f"tortuosity_{name}": tortuosity(volume, PORE_PHASE, axis, device="cpu")
-        for axis, name in zip(AXES, AXIS_NAMES, strict=True)
+        f"tortuosity_{name}": tau
+        for name, tau in zip(AXIS_NAMES, pore_tortuosity(volume), strict=True)
     }
     for phase in range(phases):
         row[f"fraction_{phase}"] = float((volume == phase).float().mean())
@@ -115,7 +116,7 @@ def closest_matches(volumes, training, phases, device):
     for axis, plane in enumerate(PLANES):
         labels = np.stack([image for _, image in images[plane].files()])
         sections = encode_phases(torch.from_numpy(labels), phases)
-        spectrum = torch.fft.rfft2(sections.float().to(device))
+        spectrum = torch.fft.rfft2(sections.to(device))
         flips = ((), (2,), (1,), (1, 2)) if plane == "xy" else ((), (2,))
         result[plane] = mean_std(
             [
@@ -136,10 +137,12 @@ def central_patches(volumes, axis, phases, device):
         inner = slice(size // 4, size // 4 + size // 2)
         for index in np.linspace(0, size - 1, SECTIONS_PER_PLANE + 2)[1:-1]:
             section = stack[int(index), inner, inner]
-            yield encode_phases(section[None], phases)[0].float().to(device)
+            yield encode_phases(section[None], phases)[0].to(device)
 
 
 def best_agreement(spectrum, patch, shape):
+    """Highest agreement of a one-hot patch over all positions inside the sections
+    of the given shape, by cross-correlation with their spectrum."""
     overlap = torch.fft.irfft2(
         (spectrum * torch.fft.rfft2(patch, s=shape).conj()).sum(1), s=shape
     )

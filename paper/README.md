@@ -37,7 +37,7 @@ Phases are one-hot vectors scaled to ±1 and noised by a variance-preserving dif
 The critics are 2D. For each plane, sections are cut from the generated pair $(x_t,x_{t+1})$ and compared with real sections noised in the same way. One critic $D$ per plane, which also receives the step $t$, scores such a pair at every scale of an area pyramid down to 16² pixels, and the losses are averaged over the scales. Training uses the regularized relativistic loss of R3GAN [14, 15],
 
 $$
-\mathcal L_D=\mathbb E\big[\operatorname{softplus}\big(D(\tilde x)-D(x)\big)\big]+\frac{\gamma}{2}\,\mathbb E\big[\lVert\nabla_{x_t}D(x)\rVert^2+\lVert\nabla_{x_t}D(\tilde x)\rVert^2\big],
+\mathcal L_D=\mathbb E\big[\mathrm{softplus}\big(D(\tilde x)-D(x)\big)\big]+\frac{\gamma}{2} \mathbb E\big[\lVert\nabla_{x_t}D(x)\rVert^2+\lVert\nabla_{x_t}D(\tilde x)\rVert^2\big],
 $$
 
 where $x$ is a real and $\tilde x$ a generated pair, and the generator minimizes the same relativistic term with the roles exchanged. Both penalties are applied at every critic update.
@@ -206,7 +206,7 @@ A two-stage diffusion GAN trained only on 2D label sections generates 3D volumes
 
 **Volumes.** For each simulated material, eight LR volumes of 128³ voxels were generated from seeds 0–7, covering the full depth, and the first four were refined to 256³. No volume was discarded. No target fraction or profile was given.
 
-**Tortuosity factor.** $\tau$ is defined by $D_{\text{eff}}=D\,\varepsilon/\tau$ and computed for steady diffusion through the pore phase between opposite faces with TauFactor [21, 22]. Generated and real volumes are solved at the same size and resolution.
+**Tortuosity factor.** $\tau$ is defined by $D_{\text{eff}}=D \varepsilon/\tau$ and computed for steady diffusion through the pore phase between opposite faces with TauFactor [21, 22]. Generated and real volumes are solved at the same size and resolution.
 
 **Confidence intervals.** The standard error of a difference combines the variances of the four generated and the four held-out volumes. Intervals use Student's t with three degrees of freedom, the smallest number the comparison allows, which makes them conservative. Each interval is for one axis, without correction for multiple comparisons.
 

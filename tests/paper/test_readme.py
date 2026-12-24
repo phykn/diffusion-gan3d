@@ -120,7 +120,7 @@ def micrograph_rows():
         ],
         "LR, nearest": cells(results["baselines"]["nearest"]),
         "LR, trilinear": cells(results["baselines"]["linear"]),
-        "SR": cells(results["steps"][str(results["step"])]),
+        "SR": cells(results["sr"]),
     }
 
 
@@ -275,7 +275,7 @@ def test_statements_about_structure():
 
 def test_statements_about_the_micrograph():
     results = read("sr-results")
-    last = results["steps"][str(results["step"])]
+    last = results["sr"]
     tau = {axis: last["tortuosity_phase0"][axis]["mean"] for axis in AXES}
     values = (spread(last["tortuosity_phase0"][axis], 2) for axis in AXES)
     assert "{}, {} and {} along z, y and x".format(*values) in PAPER
@@ -299,9 +299,7 @@ def test_statements_about_the_micrograph():
 
 def test_statements_about_plane_conditioning():
     anchor = read("lr-results")["anchor"]
-    center = max(row["index"] for row in anchor["external"])
-    external = [row for row in anchor["external"] if row["index"] == center]
-    internal = anchor["internal"]
+    external, internal = anchor["external"], anchor["internal"]
 
     def mean(rows, key):
         return np.mean([row[key] for row in rows])
@@ -349,3 +347,9 @@ def test_figures_and_citations_exist():
     }
     assert listed == list(range(1, len(listed) + 1))
     assert cited == set(listed)
+
+
+def test_math_uses_only_what_github_renders():
+    # GitHub refuses operatorname, and Markdown turns an escaped comma into a plain one.
+    assert "\\operatorname" not in PAPER
+    assert "\\," not in PAPER

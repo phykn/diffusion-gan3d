@@ -13,16 +13,15 @@ from paper.scripts import (
     evaluate_sr,
     make_figures,
 )
-from paper.scripts.anchors import nested_plane_order, pool_similarity
+from paper.scripts.anchors import nested_plane_order
 from paper.scripts.common import (
     cache_dir,
     cached,
     describe_crops,
     make_reference,
     real_crops,
-    training_image,
 )
-from paper.scripts.evaluate_sr import lr_agreement, upsample_linear, upsample_nearest
+from paper.scripts.evaluate_sr import upsample_linear, upsample_nearest
 from src.config.sample import build_stage_configs, load_sample
 
 ROOT = Path(__file__).parents[2]
@@ -101,9 +100,8 @@ def test_the_real_crops_are_those_behind_the_assets():
     configs = build_stage_configs(load_sample("real"))
     lr, sr = configs["lr"], configs["sr"]
     actual = {
-        "lr": describe_crops(make_reference(real_crops(lr, lr.data.lr_size)))
-        | {"tilt_phase1": evaluate_lr.real_tilt(training_image(lr), lr)},
-        "sr": evaluate_sr.real_summary(make_reference(real_crops(sr, sr.data.sr_size))),
+        "lr": describe_crops(make_reference(real_crops(lr, lr.data.lr_size))),
+        "sr": describe_crops(make_reference(real_crops(sr, sr.data.sr_size))),
     }
     for stage, summary in actual.items():
         expected = json.loads((ASSETS / f"{stage}-results.json").read_text())["real"]
@@ -137,7 +135,7 @@ def test_upsampling_baselines_keep_lr_labels():
 
     nearest = upsample_nearest(low, 2)
     assert nearest.shape == (8, 8, 8)
-    assert lr_agreement(nearest, low) == 1.0
+    assert torch.equal(nearest[::2, ::2, ::2], low.argmax(0))
     assert upsample_linear(low, 2).shape == (8, 8, 8)
     assert upsample_nearest(low, 3).shape == (12, 12, 12)
 
@@ -197,12 +195,3 @@ def test_nested_plane_order_covers_every_plane_in_nested_prefixes():
     assert sorted(order) == list(range(8))
     assert order[0] == 4
     assert set(order[:2]) <= set(order[:4])
-
-
-def test_pool_similarity_rewards_coarse_match():
-    target = torch.zeros((8, 8), dtype=torch.long)
-    shifted = target.clone()
-    shifted[0, 0] = 1
-
-    assert pool_similarity(target, target) == 1.0
-    assert pool_similarity(shifted, target) == pytest.approx(1 - 1 / 64)

@@ -4,12 +4,11 @@ crop of the training image, and growing numbers of planes of a known volume."""
 from typing import NamedTuple
 
 import torch
-import torch.nn.functional as F
 
 from paper.scripts.common import cached
 from src.api import PlaneAnchor
 from src.axes import PLANES
-from src.stats.anchor import measure_boundaries, measure_slice_smoothness
+from src.stats.anchor import measure_boundaries
 from src.stats.sections import label_sections
 
 # Reference volumes use other seeds than the volumes compared with them.
@@ -72,10 +71,10 @@ def sample_external(api, budget, source):
     crop = torch.tensor(source[top : top + size, left : left + size]).long()
     sections = label_sections(api.prepare_image(crop)[None])
     plane = sections[0].argmax(0).to(torch.uint8)
+    index = api.lr_size // 2
     rows = [
         {"seed": seed, "index": index} | sample_pair(api, seed, plane, "xy", index)
         for seed in budget.anchor_seeds
-        for index in (api.lr_size // 2, 0)
     ]
     return {"crop": [left, top], "plane": plane, "rows": rows}
 
@@ -150,20 +149,11 @@ def measure_plane(row, plane, axis, index):
     got, base = anchored.movedim(axis, 0), baseline.movedim(axis, 0)
     boundary = measure_boundaries(anchored, (index,), axis)
     base_boundary = measure_boundaries(baseline, (index,), axis)
-    smoothness = measure_slice_smoothness(anchored, (index,), axis, baseline)
     return {
         "exact": agreement(got[index], plane),
         "exact_baseline": agreement(base[index], plane),
-        "pool4": pool_similarity(got[index], plane),
-        "pool4_baseline": pool_similarity(base[index], plane),
         "first_change_ratio": boundary.change_ratio,
         "first_change_ratio_baseline": base_boundary.change_ratio,
-        "p95_flicker_ratio": smoothness.p95_ratio,
-        "max_flicker_ratio": smoothness.max_ratio,
-        "divergence": {
-            distance: float((got[rows] != base[rows]).float().mean())
-            for distance, rows in slices_by_distance(len(got), index)
-        },
     }
 
 
@@ -193,13 +183,3 @@ def slices_by_distance(size, index):
 
 def agreement(labels, target):
     return float((labels == target).float().mean())
-
-
-def pool_similarity(first, second):
-    """One minus the mean total variation of 4x4-cell phase fractions."""
-
-    def fractions(labels):
-        onehot = F.one_hot(labels.long(), 2).movedim(-1, 0).float()
-        return F.avg_pool2d(onehot[None], 4)[0]
-
-    return float(1 - 0.5 * (fractions(first) - fractions(second)).abs().sum(0).mean())
