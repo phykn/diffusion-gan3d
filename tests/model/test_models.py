@@ -3,13 +3,8 @@ import torch
 import torch.nn.functional as F
 
 from src.model.critic import PairCritic2D
-from src.model.denoiser import (
-    NORM_EPS,
-    ChannelNorm,
-    Denoiser3D,
-    apply_norm_silu,
-    norm_silu,
-)
+from src.model.denoiser import Denoiser3D, upsample_nearest
+from src.model.norm import ChannelNorm, eager_norm_silu, norm_silu
 
 MPS = torch.backends.mps.is_available()
 
@@ -65,50 +60,39 @@ def test_channel_norm_preserves_large_half_precision_features():
 
 @pytest.mark.skipif(not MPS, reason="MPS unavailable")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
-def test_apple_gpu_fused_norm_matches_the_eager_one(dtype):
+def test_apple_gpu_norm_kernel_matches_the_eager_norm(dtype):
     torch.manual_seed(0)
     inputs = torch.randn(2, 8, 6, 7, 9, device="mps", dtype=dtype) * 3
     scale = torch.randn(2, 8, device="mps", dtype=dtype) + 1
     shift = torch.randn(2, 8, device="mps", dtype=dtype)
     weights = torch.randn_like(inputs)
 
-    def eager_norm(x, scale, shift):
-        scale, shift = (v[:, :, None, None, None] for v in (scale, shift))
-        return apply_norm_silu(x, scale, shift, NORM_EPS)
-
     results = []
-    for norm in (norm_silu, eager_norm):
+    for norm in (norm_silu, eager_norm_silu):
         values = [v.clone().requires_grad_() for v in (inputs, scale, shift)]
         output = norm(*values)
         (output.float() * weights.float()).sum().backward()
         results.append([output, *(v.grad for v in values)])
     tolerance = 1e-5 if dtype == torch.float32 else 2e-2
-    for fused, eager in zip(*results):
-        assert fused.dtype == eager.dtype == dtype
-        torch.testing.assert_close(fused, eager, rtol=tolerance, atol=tolerance)
+    for kernel, eager in zip(*results):
+        assert kernel.dtype == eager.dtype == dtype
+        torch.testing.assert_close(kernel, eager, rtol=tolerance, atol=tolerance)
 
 
 @pytest.mark.skipif(not MPS, reason="MPS unavailable")
-def test_apple_gpu_fused_norm_compiles_once_per_grad_mode():
-    # fp32 affine weights, fp16 modulation and frozen EMA weights share one
-    # kernel per grad mode instead of using up the recompile limit.
-    from torch._dynamo.utils import counters
-
-    torch._dynamo.reset()
-    counters.clear()
-    affine = ChannelNorm(8).to("mps")
-    x = torch.randn(2, 8, 4, 4, 4, device="mps", dtype=torch.float16)
-    modulation = torch.randn(
-        1, 8, device="mps", dtype=torch.float16, requires_grad=True
-    )
-    for grad in (True, False):
-        with torch.set_grad_enabled(grad):
-            affine(x)
-            norm_silu(x, modulation, modulation)
-    affine.requires_grad_(False)
-    with torch.no_grad():
-        affine(x)
-    assert counters["stats"]["unique_graphs"] == 2
+def test_apple_gpu_upsampling_gradient_repeats_and_matches_the_cpu():
+    torch.manual_seed(0)
+    size = (32, 17, 64)
+    weights = torch.randn(1, 8, *size)
+    gradients = []
+    single, half = torch.float32, torch.float16
+    runs = ("cpu", single), ("mps", single), ("mps", half), ("mps", half)
+    for device, dtype in runs:
+        x = torch.zeros(1, 8, 16, 9, 32, device=device, dtype=dtype, requires_grad=True)
+        upsample_nearest(x, size).backward(weights.to(device, dtype))
+        gradients.append(x.grad.cpu().float())
+    torch.testing.assert_close(gradients[1], gradients[0])
+    assert torch.equal(gradients[2], gradients[3])
 
 
 def test_3d_norm_is_independent_at_each_spatial_position():

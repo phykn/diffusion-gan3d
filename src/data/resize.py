@@ -32,9 +32,9 @@ def downsample_labels(labels, num_phases, shape):
     return torch.cat(phases, 1)[0]
 
 
-def upsample_region(low_fractions, start, shape, scale):
-    """The HR region of `shape` voxels from `start` on, interpolated from the LR
-    fractions; its faces must lie on LR cell faces."""
+def upsample_region(low_fractions, start, shape, scale, device):
+    """The HR region of `shape` voxels from `start` on, interpolated on `device`
+    from the LR fractions; its faces must lie on LR cell faces."""
     if any(s % scale or n % scale for s, n in zip(start, shape)):
         raise ValueError("coarse regions must align with the LR cells.")
     low_slices, padding = [], []
@@ -43,7 +43,7 @@ def upsample_region(low_fractions, start, shape, scale):
         first, last = s // scale - 1, (s + n) // scale + 1
         low_slices.append(slice(max(0, first), min(low_size, last)))
         padding.append((max(0, -first), max(0, last - low_size)))
-    region = low_fractions[..., *low_slices]
+    region = low_fractions[..., *low_slices].to(device)
     # F.pad takes the last axis first.
     last_axis_first = tuple(v for pair in reversed(padding) for v in pair)
     region = F.pad(region, last_axis_first, mode="replicate")

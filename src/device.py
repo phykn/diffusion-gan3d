@@ -1,3 +1,5 @@
+from functools import cache
+
 import torch
 import torch.nn.functional as F
 
@@ -50,6 +52,14 @@ def is_out_of_memory(error):
 
 def wide_dtype(device):
     return torch.float32 if device.type == "mps" else torch.float64
+
+
+@cache
+def compile_metal(source, dtype, **constants):
+    """The kernels of a Metal source that names dtype REAL and uses the constants."""
+    constants["REAL"] = {torch.float16: "half", torch.float32: "float"}[dtype]
+    lines = [f"#define {name} {value}\n" for name, value in constants.items()]
+    return torch.mps.compile_shader("".join(lines) + source)
 
 
 def adaptive_pool(values, size):

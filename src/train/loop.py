@@ -84,8 +84,8 @@ class TrainingRun:
             self.save_weights()
             if last:
                 (self.root / DONE).touch()
-            # Last, since a kill during the half minute it takes in SR would
-            # otherwise lose the steps since the previous export.
+            # Last, since a kill while it runs would otherwise lose the steps since
+            # the previous export.
             self.score(done, writer)
 
     def archive(self):

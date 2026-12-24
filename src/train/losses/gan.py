@@ -14,12 +14,3 @@ def relativistic_loss(preferred, other):
         margin = second[index % len(second)] - first[index % len(first)]
         losses.append(F.softplus(margin).mean())
     return torch.stack(losses).mean()
-
-
-def gradient_penalty(scores, inputs):
-    """Mean over the score sizes of the squared input-gradient norm per sample."""
-    penalties = []
-    for logits in scores:
-        (grad,) = torch.autograd.grad(logits.sum(), inputs, create_graph=True)
-        penalties.append(grad.square().flatten(1).sum(1).mean())
-    return torch.stack(penalties).mean()

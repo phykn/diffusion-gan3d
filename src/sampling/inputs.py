@@ -78,6 +78,8 @@ class TileInputs:
         inputs = {"rows": rows, "depth": depth[..., rows]}
         if self.low is not None:
             start = tuple(region.start for region in tile.source)
-            coarse = upsample_region(self.low, start, tile.shape, self.scale)
-            inputs["coarse"] = coarse[:, :, rows].to(self.device, torch.float32)
+            coarse = upsample_region(
+                self.low, start, tile.shape, self.scale, self.device
+            )
+            inputs["coarse"] = coarse[:, :, rows]
         return inputs

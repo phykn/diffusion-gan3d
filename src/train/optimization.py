@@ -1,6 +1,7 @@
 """Optimizer steps with finite checks, and the EMA of the generator."""
 
 import torch
+from torch.nn.utils import parameters_to_vector
 
 from src.device import wide_dtype
 
@@ -15,9 +16,8 @@ def step_optimizer(optimizer, scaler, name):
     whether it stepped and the gradient metrics."""
     scaler.unscale_(optimizer)
     gradients = [p.grad for group in optimizer.param_groups for p in group["params"]]
-    dtype = wide_dtype(gradients[0].device)
-    norms = [torch.linalg.vector_norm(gradient, dtype=dtype) for gradient in gradients]
-    norm = torch.stack(norms).norm()
+    gradient = parameters_to_vector(gradients)
+    norm = torch.linalg.vector_norm(gradient, dtype=wide_dtype(gradient.device))
     finite = bool(torch.isfinite(norm))
     if not finite and not scaler.is_enabled():
         raise FloatingPointError(

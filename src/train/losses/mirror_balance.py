@@ -1,4 +1,5 @@
 import torch
+from scipy.fft import next_fast_len
 
 from src.axes import SLOPE_AXES
 from src.config.schema import MIRROR_MAX_GAP, MIRROR_TOLERANCE
@@ -39,7 +40,11 @@ def pair_correlations(probs, reach):
     """Sums of probs[:, p](x) * probs[:, q](x + o) over x, indexed [b, p, q, *o];
     a negative offset sits at its index modulo the padded size."""
     depth, height, width = probs.shape[2:]
-    sizes = [n + min(reach, n - 1) for n in (depth, height, width)]
+    # Sizes with large prime factors, such as 136 = 8 * 17, take MPS several times
+    # longer than slightly larger ones without.
+    sizes = [
+        next_fast_len(n + min(reach, n - 1), real=True) for n in (depth, height, width)
+    ]
     # Padding by hand: MPS pads five-dimensional tensors on a fallback that warns.
     padded = probs.new_zeros(*probs.shape[:2], *sizes)
     padded[..., :depth, :height, :width] = probs

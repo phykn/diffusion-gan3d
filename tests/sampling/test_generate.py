@@ -3,8 +3,10 @@ import torch
 
 import src.api
 from src.api import LowResolutionAPI, SuperResolutionAPI
+from src.config.schema import LATENT_CHANNELS
 from src.data.depth import encode_depth
-from src.sampling.inputs import TileInputs
+from src.rng import make_generator, randn
+from src.sampling.inputs import DepthPlacement, TileInputs
 from src.sampling.targets import FractionTarget
 
 
@@ -18,6 +20,23 @@ def test_scalar_and_tuple_shape_give_the_same_volume(tiny_api):
     by_shape = tiny_api.generate(shape=(24, 24, 24), seed=3)
     assert by_size.shape == (24, 24, 24)
     assert torch.equal(by_size, by_shape)
+
+
+def test_one_tile_is_the_plain_reverse_diffusion(tiny_api):
+    predictor, plan = tiny_api.predictor, tiny_api.plan()
+    depth = DepthPlacement(tiny_api.config)
+    inputs = TileInputs(tiny_api.config, plan, predictor.device, depth)(plan.tiles[0])
+    # The seed gives the first state, then the latent and the noise of each step.
+    generator = make_generator(3)
+    state = randn((1, 2, *plan.region_shape), generator)
+    for transition in reversed(range(predictor.diffusion.timesteps)):
+        latent = randn((1, LATENT_CHANNELS), generator)
+        clean = predictor(state, transition, latent, **inputs)
+        noise = randn(state.shape, generator) if transition else None
+        state = predictor.diffusion.sample_posterior(state, clean, transition, noise)
+    inside = (slice(plan.margin, -plan.margin),) * 3
+    fractions = (state[0, :, *inside] + 1) / 2
+    torch.testing.assert_close(tiny_api.generate_probs(seed=3), fractions)
 
 
 def test_blocks_give_the_tiled_size(tiny_api):

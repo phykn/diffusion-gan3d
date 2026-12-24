@@ -3,7 +3,7 @@ import torch
 from torch import nn
 
 from src.model import conv
-from src.model.conv import Conv3d, compute_weight_gradient
+from src.model.conv import Conv3d, unfolded_weight_gradient
 
 MPS = torch.backends.mps.is_available()
 
@@ -16,7 +16,7 @@ def test_unfolded_weight_gradient_matches_the_native_one(monkeypatch, chunk_byte
     x = torch.randn(2, 3, 5, 6, 7, dtype=torch.float64)
     grad = torch.randn(2, 4, 5, 6, 7, dtype=torch.float64)
     expected = torch.nn.grad.conv3d_weight(x, (4, 3, 3, 3, 3), grad, padding=1)
-    torch.testing.assert_close(compute_weight_gradient(x, grad, 3), expected)
+    torch.testing.assert_close(unfolded_weight_gradient(x, grad), expected)
 
 
 def test_cpu_keeps_the_native_convolution():
@@ -27,20 +27,29 @@ def test_cpu_keeps_the_native_convolution():
 
 
 @pytest.mark.skipif(not MPS, reason="MPS unavailable")
-@pytest.mark.parametrize("bias", [True, False])
-def test_apple_gpu_gradients_match_the_native_convolution(bias):
+@pytest.mark.parametrize("older_macos", [False, True])
+@pytest.mark.parametrize("bias,stride", [(True, 1), (False, 1), (True, 2)])
+def test_apple_gpu_gradients_match_the_native_convolution(
+    monkeypatch, bias, stride, older_macos
+):
+    if older_macos:
+        monkeypatch.setattr(conv, "has_matrix_kernels", lambda: False)
     torch.manual_seed(0)
-    native = nn.Conv3d(3, 4, 3, padding=1, bias=bias).to("mps")
-    layer = Conv3d(3, 4, 3, padding=1, bias=bias).to("mps")
+    # More channels and voxels per row than the kernel takes at once.
+    options = dict(stride=stride, padding=1, bias=bias)
+    native = nn.Conv3d(3, 18, 3, **options).to("mps")
+    layer = Conv3d(3, 18, 3, **options).to("mps")
     layer.load_state_dict(native.state_dict())
-    x = torch.randn(2, 3, 32, 32, 32, device="mps")
+    x = torch.randn(2, 3, 16, 17, 35, device="mps")
     grads = []
     for module in (native, layer):
         inputs = x.clone().requires_grad_()
         out = module(inputs)
         out.square().mean().backward()
         grads.append([inputs.grad, *(p.grad for p in module.parameters())])
-    assert type(out.grad_fn).__name__ == "_Conv3dFunctionBackward"
+    # Without the kernel, strided layers stay native.
+    own = type(out.grad_fn).__name__ == "_Conv3dFunctionBackward"
+    assert own == (stride == 1 or not older_macos)
     for fast, reference in zip(*grads):
         torch.testing.assert_close(fast, reference, rtol=1e-4, atol=1e-6)
 
@@ -109,13 +118,7 @@ def test_apple_gpu_frozen_weights_take_the_fast_input_gradient(kernel):
 
 
 @pytest.mark.skipif(not MPS, reason="MPS unavailable")
-def test_apple_gpu_falls_back_outside_the_fast_case():
-    x = torch.randn(1, 2, 32, 32, 32, device="mps")
-    strided = Conv3d(2, 3, 3, stride=2, padding=1).to("mps")
-    assert type(strided(x).grad_fn).__name__ == "ConvolutionBackward0"
-    small = Conv3d(2, 3, 3, padding=1).to("mps")
-    assert type(small(x[..., :8, :8, :8]).grad_fn).__name__ == "ConvolutionBackward0"
-    with torch.no_grad():
-        torch.testing.assert_close(
-            small(x), nn.functional.conv3d(x, small.weight, small.bias, padding=1)
-        )
+def test_apple_gpu_small_grids_keep_the_native_convolution():
+    layer = Conv3d(2, 3, 3, padding=1).to("mps")
+    out = layer(torch.randn(1, 2, 8, 8, 8, device="mps"))
+    assert type(out.grad_fn).__name__ == "ConvolutionBackward0"

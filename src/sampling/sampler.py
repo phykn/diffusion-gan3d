@@ -1,4 +1,6 @@
 import math
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 from tqdm import tqdm
@@ -62,6 +64,7 @@ class TileSampler:
         )
         # RePaint resampling: with anchors, each guided step runs this many times.
         self.rounds = RESAMPLE_ROUNDS if guide is not None and guide.has_anchors else 1
+        self.noise_thread = ThreadPoolExecutor(1)
         device = predictor.device if storage == "cuda" else torch.device("cpu")
         phases = predictor.num_phases
         # An fp16 state scored the same but cut the measured peak memory by only 1-2%.
@@ -103,9 +106,27 @@ class TileSampler:
         for layer, end in enumerate(ends):
             first = layer * tiles_per_layer
             layer_tiles = range(first, first + tiles_per_layer)
+            # The CPU draws the noise while the GPU predicts.
+            noise = self.noise_thread.submit(
+                self._draw_noise, layer_tiles, end, transition
+            )
             guides = [self._predict(i, transition, latent) for i in layer_tiles]
             for index, guide in zip(layer_tiles, guides, strict=True):
-                self._finish(plan.tiles[index], guide, end, transition)
+                self._finish(plan.tiles[index], guide, end, transition, noise.result())
+
+    def _draw_noise(self, tiles, end, transition):
+        """The noise that _finish takes for these tiles, in that order."""
+        noise = deque()
+        if transition == 0:
+            return noise
+        for index in tiles:
+            anchored = self.guide is not None and self.guide.anchors_per_tile[index]
+            for part, _ in self._finished_parts(self.plan.tiles[index], end):
+                shape = self.state[..., *part].shape
+                # _replace_anchored takes noise of its own.
+                draws = 2 if anchored else 1
+                noise.extend(randn(shape, self.generator) for _ in range(draws))
+        return noise
 
     def _predict(self, index, transition, latent):
         """Add a tile's prediction to the blend sums; returns its guide."""
@@ -127,32 +148,34 @@ class TileSampler:
         self.slab.add(tile, window, prediction, guide_step)
         return guide
 
-    def _finish(self, tile, guide, end, transition):
-        """Step the state, or write the output, where the tile owns the result:
-        in its target, from its first row to `end`."""
+    def _finished_parts(self, tile, end):
+        """Where the tile owns the result: in its target, from its first row to
+        `end`; in parts that are contiguous in the slab."""
+        return self.slab.split((slice(tile.source[0].start, end), *tile.target[1:]))
+
+    def _finish(self, tile, guide, end, transition, noise):
+        """Step the state, or write the output, where the tile owns the result."""
         slab = self.slab
-        region = (slice(tile.source[0].start, end), *tile.target[1:])
-        for part, slab_part in slab.split(region):
+        for part, slab_part in self._finished_parts(tile, end):
             weight = slab.weight[..., *slab_part]
             clean = slab.prediction[..., *slab_part] / weight
             if transition == 0:
                 _write_output(self.output, part, clean, self.plan.margin)
             else:
                 current = self.state[..., *part]
-                noise = randn(current.shape, self.generator, current.device)
                 previous = self.predictor.diffusion.sample_posterior(
-                    current, clean, transition, noise
+                    current, clean, transition, noise.popleft().to(current.device)
                 )
                 if slab.guide_step is not None:
                     previous = previous - slab.guide_step[..., *slab_part] / weight
                 if guide is not None and guide.image is not None:
                     previous = self._replace_anchored(
-                        previous, guide, tile, part, transition
+                        previous, guide, tile, part, transition, noise.popleft()
                     )
                 self.state[..., *part] = previous
             slab.clear(slab_part)
 
-    def _replace_anchored(self, previous, guide, tile, part, transition):
+    def _replace_anchored(self, previous, guide, tile, part, transition, noise):
         """RePaint: anchored voxels of x_t take the anchor noised to step t."""
         in_tile = tuple(
             slice(region.start - source.start, region.stop - source.start)
@@ -160,8 +183,9 @@ class TileSampler:
         )
         image = guide.image[..., *in_tile].to(previous.device)
         mask = guide.mask[..., *in_tile].to(previous.device)
-        noise = randn(image.shape, self.generator, previous.device)
-        known = self.predictor.diffusion.add_noise(image, transition, noise)
+        known = self.predictor.diffusion.add_noise(
+            image, transition, noise.to(previous.device)
+        )
         return torch.where(mask, known, previous)
 
     def _add_noise_back(self, transition):
@@ -247,13 +271,14 @@ def _write_output(output, region, clean, margin):
 
 
 def _pick_labels(channels):
-    """The argmax over the phases, in chunks that bound its int64 indices."""
+    """The argmax over the phases, in chunks that bound its int64 indices. max
+    finds it about 20 times faster than argmax along the first axis."""
     shape = channels.shape[1:]
     labels = torch.empty(shape, dtype=torch.uint8)
     depth = max(1, 1024**2 // math.prod(shape[1:]))
     for start in range(0, shape[0], depth):
         layers = slice(start, start + depth)
-        labels[layers] = channels[:, layers].argmax(0).to(torch.uint8)
+        labels[layers] = channels[:, layers].max(0).indices.to(torch.uint8)
     return labels
 
 

@@ -81,7 +81,7 @@ class Trainer:
         # fp16 denoiser under the GradScaler on CUDA and MPS; the critics score
         # the generator's samples in fp16 on CUDA only: on MPS (torch 2.14) fp16
         # critics fault the GPU. Critic updates take R1/R2 every time and run
-        # in fp32, where the double backward stays finite.
+        # in fp32, where both stay finite.
         self.denoiser_amp = gpu_amp(self.device)
         self.critic_amp = self.device.type == "cuda"
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=self.denoiser_amp)

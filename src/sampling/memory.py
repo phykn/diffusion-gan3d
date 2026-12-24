@@ -64,6 +64,8 @@ def estimate_memory(config, plan, device, *, probabilities=False, guided=False):
     if guided:
         working_values += GUIDE_VALUES_PER_CHANNEL * channels
     host = (FLOAT_BYTES * num_phases if probabilities else 1) * output_voxels
+    # The noise of one layer of tiles, drawn ahead; anchored voxels take it twice.
+    host += FLOAT_BYTES * (2 if guided else 1) * num_phases * slab_voxels
     if config.stage == "sr":
         # The coarse input is one more volume on the device; the LR fractions and
         # their padded copy stay in RAM.

@@ -1,3 +1,5 @@
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -6,6 +8,23 @@ from src.device import adaptive_pool
 from src.model.layers import SinusoidalEmbedding, build_embedding_mlp, run_block
 
 NEGATIVE_SLOPE = 0.2
+
+
+class Layers:
+    """Runs the activations and convolutions of a critic. A critic update
+    (src/train/critics.py) runs them its own way, and relies on the critic being
+    piecewise linear in its images."""
+
+    def activate(self, x):
+        return F.leaky_relu(x, NEGATIVE_SLOPE)
+
+    def convolve(self, convolution, x, shift=None):
+        """The convolution of x, plus a shift [B, C] of its channels."""
+        out = convolution(x)
+        return out if shift is None else out + shift[..., None, None]
+
+
+PLAIN = Layers()
 
 
 class CriticBlock(nn.Module):
@@ -21,11 +40,10 @@ class CriticBlock(nn.Module):
         nn.init.zeros_(self.conv2.weight)
         nn.init.zeros_(self.conv2.bias)
 
-    def forward(self, x, embedding):
-        residual = self.conv1(F.leaky_relu(x, NEGATIVE_SLOPE))
-        residual = residual + self.time(embedding)[..., None, None]
-        residual = self.conv2(F.leaky_relu(residual, NEGATIVE_SLOPE))
-        return x + residual
+    def forward(self, x, embedding, layers=PLAIN):
+        shift = self.time(embedding)
+        residual = layers.convolve(self.conv1, layers.activate(x), shift)
+        return x + layers.convolve(self.conv2, layers.activate(residual))
 
 
 class PairCritic2D(nn.Module):
@@ -70,30 +88,38 @@ class PairCritic2D(nn.Module):
     def forward(self, x_previous, x_current, depth, transition):
         """Scores [B] at every size, full size first. depth: the encoding
         [B, depth_channels, rows] of each section row, None for xy."""
-        row_shape = (self.depth_channels, x_current.shape[-2])
-        if self.depth_channels and (depth is None or depth.shape[1:] != row_shape):
-            raise ValueError("side critics need the depth of every row.")
         pair = torch.cat((x_previous, x_current), dim=1)
-        embedding = self.time_mlp(self.time_embedding(transition, len(pair)))
-        return tuple(
-            self._score_one_size(resized, embedding, depth)
-            for resized in self._build_pyramid(pair)
-        )
+        return self.score(self.build_pyramid(pair), depth, transition)
 
-    def _build_pyramid(self, pair):
-        yield pair
+    def build_pyramid(self, pair):
+        pyramid = [pair]
         while min(pair.shape[-2:]) >= 2 * self.pyramid_min_size:
             pair = adaptive_pool(pair, tuple(size // 2 for size in pair.shape[-2:]))
-            yield pair
+            pyramid.append(pair)
+        return pyramid
 
-    def _score_one_size(self, pair, embedding, depth):
-        x = self.input(pair)
-        checkpointing = self.gradient_checkpointing and self.training
+    def score(self, pyramid, depth, transition, layers=PLAIN):
+        """The scores of one pair per size."""
+        row_shape = (self.depth_channels, pyramid[0].shape[-2])
+        if self.depth_channels and (depth is None or depth.shape[1:] != row_shape):
+            raise ValueError("side critics need the depth of every row.")
+        embedding = self.time_mlp(self.time_embedding(transition, len(pyramid[0])))
+        return tuple(
+            self._score_one_size(pair, embedding, depth, layers) for pair in pyramid
+        )
+
+    def _score_one_size(self, pair, embedding, depth, layers):
+        x = layers.convolve(self.input, pair)
+        # A critic update keeps its activations, so it has none to recompute.
+        checkpointing = (
+            self.gradient_checkpointing and self.training and layers is PLAIN
+        )
         for level, block in enumerate(self.blocks):
+            block = partial(block, layers=layers)
             x = run_block(block, x, embedding, checkpointing)
             if level < len(self.downsample):
-                x = self.downsample[level](x)
-        rows = F.leaky_relu(x, NEGATIVE_SLOPE).mean(-1)
+                x = layers.convolve(self.downsample[level], x)
+        rows = layers.activate(x).mean(-1)
         score = self.output(rows.mean(-1)).squeeze(1)
         if self.depth_channels:
             depth = adaptive_pool(depth[..., None], (rows.shape[-1], 1)).squeeze(-1)

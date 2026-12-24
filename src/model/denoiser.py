@@ -1,39 +1,15 @@
 import math
-from functools import cache
 
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.autograd.function import once_differentiable
 
 from src.model.conv import Conv3d
 from src.model.layers import SinusoidalEmbedding, build_embedding_mlp, run_block
+from src.model.norm import AdaptiveNorm, ChannelNorm
 
 INV_SQRT_TWO = 1.0 / math.sqrt(2.0)
-NORM_EPS = 1.0e-5
-
-
-class ChannelNorm(nn.Module):
-    """Channel norm with learned scale and shift, then SiLU."""
-
-    def __init__(self, channels):
-        super().__init__()
-        self.scale = nn.Parameter(torch.ones(channels))
-        self.shift = nn.Parameter(torch.zeros(channels))
-
-    def forward(self, x):
-        return norm_silu(x, self.scale[None], self.shift[None])
-
-
-class AdaptiveNorm(nn.Module):
-    """Channel norm with scale and shift from the embedding, then SiLU."""
-
-    def __init__(self, channels, embedding_channels):
-        super().__init__()
-        self.affine = nn.Linear(embedding_channels, 2 * channels)
-
-    def forward(self, x, embedding):
-        scale, shift = self.affine(F.silu(embedding)).chunk(2, dim=1)
-        return norm_silu(x, 1.0 + scale, shift)
 
 
 class DenoiserBlock(nn.Module):
@@ -57,7 +33,28 @@ class Upsample(nn.Module):
 
     def forward(self, x, size):
         # Convolving before enlarging costs an eighth of convolving after.
-        return F.interpolate(self.conv(x), size=size, mode="nearest")
+        return upsample_nearest(self.conv(x), size)
+
+
+def upsample_nearest(x, size):
+    """To twice the size, or one voxel less."""
+    if x.device.type == "mps":
+        return _NearestOnMPS.apply(x, size)
+    return F.interpolate(x, size=size, mode="nearest")
+
+
+class _NearestOnMPS(torch.autograd.Function):
+    """PyTorch's own gradient takes longer on MPS, and adds in a random order, so
+    that no two runs agree."""
+
+    @staticmethod
+    def forward(ctx, x, size):
+        return F.interpolate(x, size=size, mode="nearest")
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, output_grad):
+        return F.avg_pool3d(output_grad, 2, ceil_mode=True, divisor_override=1), None
 
 
 class Denoiser3D(nn.Module):
@@ -176,27 +173,3 @@ class Denoiser3D(nn.Module):
             x = run_block(block, x, embedding, checkpointing)
 
         return self.output(self.output_norm(x))
-
-
-def norm_silu(x, scale, shift):
-    """Normalize every voxel over its channels, scale and shift [B, C], SiLU."""
-    # One dtype and no stray requires_grad keep the MPS kernel from recompiling.
-    scale, shift = (v[:, :, None, None, None].float() for v in (scale, shift))
-    if not torch.is_grad_enabled():
-        scale, shift = scale.detach(), shift.detach()
-    apply = compile_norm_silu() if x.device.type == "mps" else apply_norm_silu
-    return apply(x, scale, shift, NORM_EPS)
-
-
-@cache
-def compile_norm_silu():
-    # On MPS one compiled kernel is faster and uses less memory than eager steps.
-    return torch.compile(apply_norm_silu)
-
-
-def apply_norm_silu(x, scale, shift, eps):
-    dtype = x.dtype
-    normalized = x.float()
-    variance, mean = torch.var_mean(normalized, dim=1, keepdim=True, correction=0)
-    normalized = ((normalized - mean) * torch.rsqrt(variance + eps)).to(dtype)
-    return F.silu(normalized * scale.to(dtype) + shift.to(dtype))
