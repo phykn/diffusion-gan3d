@@ -177,17 +177,25 @@ def training_image(config):
     return read_labels(list_images(resolve_path(config.data.images["xy"][0]))[0])
 
 
+def depth_origins(config):
+    """The top source rows of the evaluated volumes, evenly over the image. The
+    model follows depth, so volumes and real crops must cover the same depths."""
+    last = config.data.depth_extent - config.data.sr_size
+    return np.linspace(0, last, SAMPLES).round().astype(int).tolist()
+
+
 def real_crops(config, patch_size):
-    """Random crops of the training image on a patch_size grid, one-hot."""
+    """Crops of the training image on a patch_size grid, one-hot: at the depths of
+    the evaluated volumes, from random columns."""
     labels = training_image(config)
     size = config.data.sr_size
-    height, width = labels.shape
-    # Preserve the published half-split normalization by drawing top then left.
     rng = np.random.RandomState(REAL_SEED)
+    origins = depth_origins(config)
     crops = []
-    for _ in range(REAL_CROPS):
-        top = int(rng.randint(0, height - size + 1))
-        left = int(rng.randint(0, width - size + 1))
+    for index in range(REAL_CROPS):
+        # Neighbours share a depth, so the halves of a split (even, odd) do too.
+        top = origins[index // 2 % len(origins)]
+        left = int(rng.randint(0, labels.shape[1] - size + 1))
         crops.append(labels[top : top + size, left : left + size])
     probs = encode_phases(torch.from_numpy(np.stack(crops)), config.data.num_phases)
     return label_sections(resize_phases(probs, (patch_size,) * 2))

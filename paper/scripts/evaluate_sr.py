@@ -12,6 +12,7 @@ from paper.scripts.common import (
     cache_dir,
     cached,
     connectivity,
+    depth_origins,
     describe_crops,
     describe_volumes,
     make_reference,
@@ -54,7 +55,10 @@ def evaluate(args):
     low = cached(
         cache / "lr.pt",
         args.reuse,
-        lambda: [api.lr.generate_probs(seed=seed) for seed in range(samples)],
+        lambda: [
+            api.lr.generate_probs(seed=seed, depth_origin=origin)
+            for seed, origin in enumerate(depth_origins(config)[:samples])
+        ],
     )
 
     results = {
@@ -106,8 +110,10 @@ def real_summary(reference):
 
 def refine_samples(export, device, volumes, offset=0):
     model = SuperResolutionAPI(export, device)
+    origins = depth_origins(model.config)
     return [
-        model.refine(volume, seed=seed) for seed, volume in enumerate(volumes, offset)
+        model.refine(volume, seed=offset + index, depth_origin=origins[index])
+        for index, volume in enumerate(volumes)
     ]
 
 

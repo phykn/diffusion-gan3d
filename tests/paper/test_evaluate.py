@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 import torch
 
-from paper.scripts import evaluate_anode, evaluate_lr, evaluate_sr, make_figures
+from paper.scripts import (
+    evaluate_heldout,
+    evaluate_lr,
+    evaluate_simulated,
+    evaluate_sr,
+    make_figures,
+)
 from paper.scripts.anchors import nested_plane_order, pool_similarity
 from paper.scripts.common import (
     cache_dir,
@@ -23,16 +29,15 @@ ROOT = Path(__file__).parents[2]
 ASSETS = ROOT / "paper" / "assets"
 FIGURES = {
     "01-training-data.png",
-    "02-generated-volume.png",
-    "03-generated-slices.png",
     "lr-training.png",
     "lr-anchor.png",
     "sr-training.png",
     "sr-sections.png",
     "sr-volume.png",
-    "anode-profile.png",
-    "anode-sections.png",
-    "anode-volume.png",
+    "tiny_anode-profile.png",
+    "tiny_anode-sections.png",
+    "tiny_anode-volume.png",
+    "overview.png",
 }
 
 
@@ -42,7 +47,7 @@ def results(tiny_lr_run, tiny_sr_run, tiny_anode_sr_run, tmp_path_factory):
     common = ("--device", "cpu", "--smoke", "--out", str(out))
     evaluate_lr.main(["--run", str(tiny_lr_run), *common])
     evaluate_sr.main(["--run", str(tiny_sr_run), *common])
-    evaluate_anode.main(["--run", str(tiny_anode_sr_run), *common])
+    evaluate_simulated.main(["--run", str(tiny_anode_sr_run), *common])
     return out
 
 
@@ -64,7 +69,8 @@ def test_reuse_reads_the_cached_volumes(results, tiny_lr_run, monkeypatch):
 def test_figures_from_smoke_results(results, tmp_path):
     make_figures.main(["--results", str(results), "--out", str(tmp_path)])
 
-    assert {path.name for path in tmp_path.iterdir()} == FIGURES
+    # Only a held-out comparison, which another test may have added, brings this one.
+    assert {path.name for path in tmp_path.iterdir()} - {"tortuosity.png"} == FIGURES
 
 
 def test_a_full_evaluation_refuses_a_smoke_cache(results, tiny_lr_run):
@@ -134,6 +140,55 @@ def test_upsampling_baselines_keep_lr_labels():
     assert lr_agreement(nearest, low) == 1.0
     assert upsample_linear(low, 2).shape == (8, 8, 8)
     assert upsample_nearest(low, 3).shape == (12, 12, 12)
+
+
+def test_heldout_volumes_equal_to_the_generated_mean_have_no_error():
+    generated = {"mean": 2.0, "std": 0.2}
+
+    same = evaluate_heldout.compare_means(generated, 4, [1.9, 2.1])
+    assert same["error_percent"] == pytest.approx(0)
+    # sqrt(0.04 / 4 + 0.02 / 2) / 2
+    assert same["error_sem"] == pytest.approx(100 * 0.02**0.5 / 2)
+    assert evaluate_heldout.compare_means(generated, 4, [2.4, 2.6])[
+        "error_percent"
+    ] == pytest.approx(-20)
+
+
+def test_heldout_evaluation_measures_every_volume(results, tiny_anode):
+    volumes = tiny_anode.parent / "data" / "volumes"
+    path = results / "tiny_anode-results.json"
+    evaluate_heldout.main(
+        ["--results", str(path), "--volumes", str(volumes), "--device", "cpu"]
+    )
+
+    written = json.loads((results / "tiny_anode-heldout.json").read_text())
+    assert all(len(values) == 2 for values in written["heldout"].values())
+    # These volumes supplied the training sections, so each finds itself.
+    for match in written["closest_training_match"]["heldout"].values():
+        assert match["mean"] == pytest.approx(1)
+
+
+def test_the_tortuosity_figure_needs_a_heldout_comparison(results, tmp_path):
+    evaluated = {
+        "tortuosity_phase0": {
+            axis: {"generated": {"mean": 1.5, "std": 0.1}, "real_values": [1.4, 1.6]}
+            for axis in "zyx"
+        }
+    }
+    heldout = {
+        "heldout": {f"tortuosity_{axis}": [1.4, 1.5] for axis in "zyx"}
+        | {"fraction_0": [0.5, 0.5]},
+        "tortuosity_error": {
+            axis: {"sr": {"error_percent": 1.0, "error_sem": 0.5}} for axis in "zyx"
+        },
+    }
+    run = json.loads((results / "tiny_anode-results.json").read_text())["run"]
+    (tmp_path / "a-results.json").write_text(json.dumps({"run": run, "sr": evaluated}))
+    (tmp_path / "a-heldout.json").write_text(json.dumps(heldout))
+
+    make_figures.render_tortuosity(tmp_path, ["a"], tmp_path / "tortuosity.png")
+
+    assert (tmp_path / "tortuosity.png").is_file()
 
 
 def test_nested_plane_order_covers_every_plane_in_nested_prefixes():

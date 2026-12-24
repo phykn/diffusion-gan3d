@@ -13,6 +13,7 @@ from paper.scripts.common import (
     cache_dir,
     cached,
     connectivity,
+    depth_origins,
     describe_crops,
     describe_volumes,
     load_config,
@@ -93,7 +94,11 @@ def real_tilt(source, config):
 
 def generate_samples(export, device, count):
     model = LowResolutionAPI(export, device)
-    return [model.generate(seed=seed) for seed in range(count)]
+    origins = depth_origins(model.config)[:count]
+    return [
+        model.generate(seed=seed, depth_origin=origin)
+        for seed, origin in enumerate(origins)
+    ]
 
 
 def describe_step(volumes, reference, full):

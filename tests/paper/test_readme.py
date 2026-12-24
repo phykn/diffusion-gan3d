@@ -1,304 +1,351 @@
+"""The numbers printed in paper/README.md are those of paper/assets/*.json."""
+
 import json
 import re
 from pathlib import Path
 
 import numpy as np
+import pytest
+from scipy import stats
 
 ROOT = Path(__file__).resolve().parents[2]
+ASSETS = ROOT / "paper/assets"
+PAPER = (ROOT / "paper/README.md").read_text(encoding="utf-8")
+SIMULATED = ("anode", "particles")
+AXES = "zyx"
+PHASES = {
+    "anode": ("Pore", "Graphite", "Silicon"),
+    "particles": ("Pore", "Small spheres", "Long ellipsoids"),
+}
 
 
-def read_paper():
-    return (ROOT / "paper/README.md").read_text(encoding="utf-8")
+def read(name):
+    return json.loads((ASSETS / f"{name}.json").read_text(encoding="utf-8"))
 
 
-def read_results(stage):
-    path = ROOT / f"paper/assets/{stage}-results.json"
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def table(paper, header):
+def table(header):
     """Cells of the paper table whose first column is header, by row name."""
-    lines = paper.splitlines()
+    lines = PAPER.splitlines()
     start = next(i for i, line in enumerate(lines) if line.startswith(f"| {header} |"))
     rows = {}
     for line in lines[start + 2 :]:
         if not line.startswith("|"):
             break
-        name, *cells = (cell.strip().strip("*") for cell in line.strip("|").split("|"))
+        name, *cells = (cell.strip() for cell in line.strip("|").split("|"))
         rows[name] = cells
     return rows
 
 
-def spread(values, digits, scale=1.0, unit=""):
-    """Mean ± standard deviation of a summary or of raw values, as the paper prints it."""
-    if isinstance(values, dict):
-        mean, std = values["mean"], values["std"]
-    else:
-        mean, std = np.mean(values), np.std(values, ddof=1)
-    return f"{scale * mean:.{digits}f} ± {scale * std:.{digits}f}{unit}"
+def spread(values, digits, scale=1):
+    """Mean ± standard deviation of a summary or of raw values."""
+    if not isinstance(values, dict):
+        values = {"mean": np.mean(values), "std": np.std(values, ddof=1)}
+    return f"{scale * values['mean']:.{digits}f} ± {scale * values['std']:.{digits}f}"
 
 
-def section_cells(summary):
-    planes = summary["planes"].values()
-    error = {
-        key: np.mean([plane[key] for plane in planes])
-        for key in ("two_point_mae", "chord_tv", "cluster_error")
-    }
-    return [
-        f"{summary['structure']:.2f}",
-        f"{error['two_point_mae']:.4f}",
-        f"{error['chord_tv']:.4f}",
-        f"{error['cluster_error']:.3f}",
-        spread(summary["phase0_fraction"], 3),
-        spread(summary["interface_density"], 4),
-    ]
+def signed(value, digits=1):
+    return f"{value:+.{digits}f}".replace("-", "−")
 
 
-def signed(value):
-    """A value at two decimals with the paper's minus sign."""
-    return f"{value:.2f}".replace("-", "−")
+def bruggeman_error(heldout, axis):
+    estimate = np.mean(heldout["fraction_0"]) ** -0.5
+    return 100 * (estimate / np.mean(heldout[f"tortuosity_{axis}"]) - 1)
 
 
-def real_cells(real):
-    return ["—"] * 4 + [
-        spread(real["phase0_fraction"], 3),
-        spread(real["interface_density"], 4),
-    ]
-
-
-def test_paper_numbers_and_figures_match_lr_results():
-    paper = read_paper()
-    results = read_results("lr")
-    best = results["steps"][str(results["best_step"])]
-    assert f"**{best['structure']:.2f}**" in paper
-    tilt = best["tilt_phase1"]
-    zy, zx, yx = (signed(tilt[pair]["balance"]) for pair in ("zy", "zx", "yx"))
-    counts = [tilt[pair]["count"] for pair in tilt]
-    assert f"balances {zy}, {zx} and {yx} in the zy, zx and yx planes" in paper
-    assert f"over {min(counts)}–{max(counts)} particles" in paper
-    tau = best["tortuosity_phase0"]
-    assert (
-        f"{tau['z']['mean']:.2f} ± {tau['z']['std']:.2f}, "
-        f"{tau['y']['mean']:.2f} ± {tau['y']['std']:.2f}, and "
-        f"{tau['x']['mean']:.2f} ± {tau['x']['std']:.2f}"
-    ) in paper
-
-    figures = re.findall(r'<img src="([^"]+)"', paper)
-    assert figures
-    assert all((ROOT / "paper" / figure).is_file() for figure in figures)
-
-
-def test_paper_numbers_match_sr_results():
-    paper = read_paper()
-    results = read_results("sr")
-    best = results["steps"][str(results["best_step"])]
-    assert f"**{best['structure']:.2f}**" in paper
-    for name in ("nearest", "linear"):
-        assert f"| {results['baselines'][name]['structure']:.2f} |" in paper
-    assert f"| {results['steps']['2500']['structure']:.2f} |" in paper
-    for summary in (results["real"], best):
-        fraction = summary["phase0_fraction"]
-        assert f"{fraction['mean']:.3f} ± {fraction['std']:.3f}" in paper
-    assert f"{100 * best['lr_agreement']['mean']:.1f}% of LR voxels" in paper
-    reseed = results["reseed"]
-    assert f"changes {100 * reseed['from_nearest']['mean']:.1f}% of HR" in paper
-    assert f"differ in {100 * reseed['between_seeds']['mean']:.1f}%" in paper
-    tau = best["tortuosity_phase0"]
-    assert (
-        f"{tau['z']['mean']:.2f} ± {tau['z']['std']:.2f}, "
-        f"{tau['y']['mean']:.2f} ± {tau['y']['std']:.2f}, and "
-        f"{tau['x']['mean']:.2f} ± {tau['x']['std']:.2f}"
-    ) in paper
-    for phase, label in ((0, "pore"), (1, "solid")):
-        span = 100 * best[f"percolation_phase{phase}"]["z"]["mean"]
-        assert f"{span:.1f}% of {label}" in paper
-
-
-def test_lr_table_matches_results():
-    results = read_results("lr")
-    rows = table(read_paper(), "Step")
-    best, last = results["best_step"], max(map(int, results["steps"]))
-    labels = {last: " (last)"}
-    labels[best] = " (selected, last)" if best == last else " (selected)"
-
-    assert rows.pop("Real crops") == real_cells(results["real"])
-    for step, summary in results["steps"].items():
-        assert rows.pop(step + labels.get(int(step), "")) == section_cells(summary)
-    assert not rows
-
-
-def test_sr_table_matches_results():
-    results = read_results("sr")
-    rows = table(read_paper(), "Volumes")
-
-    def agreement(summary):
-        value = 100 * summary["lr_agreement"]["mean"]
-        return "100%" if value == 100 else f"{value:.1f}%"
-
-    assert rows.pop("Real crops") == real_cells(results["real"]) + ["—"]
-    for name, label in (("nearest", "nearest"), ("linear", "trilinear")):
-        summary = results["baselines"][name]
-        assert rows.pop(f"LR, {label}") == section_cells(summary) + [agreement(summary)]
-    for step, summary in results["steps"].items():
-        selected = " (selected)" if int(step) == results["best_step"] else ""
-        assert rows.pop(f"SR, step {step}{selected}") == section_cells(summary) + [
-            agreement(summary)
-        ]
-    assert not rows
-
-
-def test_anchor_table_matches_results():
-    anchor = read_results("lr")["anchor"]
-    rows = table(read_paper(), "Anchor")
-    center = max(row["index"] for row in anchor["external"])
-    cases = {
-        "Internal": anchor["internal"],
-        "External, center": [r for r in anchor["external"] if r["index"] == center],
-        "External, boundary": [r for r in anchor["external"] if r["index"] == 0],
-    }
-
-    for name, group in cases.items():
-
-        def column(key, scale=1.0, digits=2, unit=""):
-            return spread([row[key] for row in group], digits, scale, unit)
-
-        assert rows.pop(name) == [
-            str(len(group)),
-            column("exact_baseline", 100, 1, "%"),
-            column("exact", 100, 1, "%"),
-            column("pool4", 100, 1, "%"),
-            column("first_change_ratio"),
-            column("first_change_ratio_baseline"),
-            column("p95_flicker_ratio"),
-        ]
-    assert not rows
-
-
-def test_paper_text_numbers_match_results():
-    paper = read_paper()
-    lr, sr = read_results("lr"), read_results("sr")
-    assert f"({lr['training_minutes']:.0f} minutes" in paper
-    assert f"({sr['training_minutes'] / 60:.1f} hours)" in paper
-    for results, text in ((lr, "{}% below the real crops'"), (sr, "falls {}% short")):
-        best = results["steps"][str(results["best_step"])]
-        real = results["real"]["interface_density"]["mean"]
-        gap = 100 * abs(1 - best["interface_density"]["mean"] / real)
-        assert text.format(f"{gap:.1f}") in paper
-
-    best = lr["best_step"]
-    selected = next(row for row in lr["selection"] if row["step"] == best)
-    scores = (
-        f"{lr['steps'][str(best)]['structure']:.2f} against {selected['structure']:.2f}"
-    )
-    assert f"({scores} for step {best})" in paper
-
-    anchor = lr["anchor"]
-    reference = [row["reference"] for row in anchor["internal"]]
-    for distance, text in ((1, "one voxel away"), (4, "at four"), (12, "at twelve")):
-        agreement = np.mean([r[str(distance)]["anchored"] for r in reference])
-        assert f"{100 * agreement:.1f}% {text}" in paper
-    divergence = [
-        100 * np.mean([row["divergence"][d] for row in anchor["internal"]])
-        for d in anchor["internal"][0]["divergence"]
-    ]
-    assert f"differ in {min(divergence):.0f}–{max(divergence):.0f}% of voxels" in paper
-    for count, text in ((0, "no anchors"), (8, "eight planes"), (16, "sixteen")):
-        whole = [r["whole"] for r in anchor["coverage"] if r["count"] == count]
-        assert f"{100 * np.mean(whole):.1f}% with {text}" in paper
-
-
-def test_anode_table_matches_results():
-    results = read_results("anode")
-    rows = table(read_paper(), "Measure")
-
-    for axis in "zyx":
-        lr, sr = (results[s]["tortuosity_phase0"][axis] for s in ("lr", "sr"))
-        assert rows.pop(f"Pore tortuosity, {axis}") == [
-            spread(lr["generated"], 2),
-            f"{lr['real']['mean']:.2f}",
-            spread(sr["generated"], 2),
-            f"{sr['real']['mean']:.2f}",
-        ]
-        for phase, name in (("1", "Graphite"), ("2", "Silicon")):
-            lr, sr = (results[s]["chord_mean"][phase][axis] for s in ("lr", "sr"))
-            assert rows.pop(f"{name} chord, {axis}") == [
-                spread(lr["generated"], 2),
-                f"{lr['real']['mean']:.2f}",
-                spread(sr["generated"], 2),
-                f"{sr['real']['mean']:.2f}",
+def tortuosity_rows():
+    rows = {}
+    for name in SIMULATED:
+        results, held = read(f"{name}-results"), read(f"{name}-heldout")
+        for axis in AXES:
+            error = held["tortuosity_error"][axis]
+            reach = stats.t.ppf(0.975, 3) * error["sr"]["error_sem"]
+            mean = error["sr"]["error_percent"]
+            rows[f"{name.capitalize()}, {axis}"] = [
+                spread(results["sr"]["tortuosity_phase0"][axis]["generated"], 3),
+                spread(held["heldout"][f"tortuosity_{axis}"], 3),
+                f"{signed(mean)}% [{signed(mean - reach)}, {signed(mean + reach)}]",
+                f"{signed(error['nearest']['error_percent'])}%",
+                f"{signed(bruggeman_error(held['heldout'], axis))}%",
             ]
-    largest = [
-        cell
-        for stage in ("lr", "sr")
-        for cell in (
-            f"{results[stage]['largest_component']['2']['generated']['mean']:.2f}",
-            ", ".join(
-                f"{v:.2f}"
-                for v in results[stage]["largest_component"]["2"]["real_values"]
+    return rows
+
+
+def chord_rows():
+    rows = {}
+    for name in SIMULATED:
+        generated = read(f"{name}-results")["sr"]["chord_mean"]
+        held = read(f"{name}-heldout")["heldout"]
+        for phase, label in enumerate(PHASES[name]):
+            rows[f"{name.capitalize()}, {label.lower()}"] = [
+                f"{generated[str(phase)][axis]['generated']['mean']:.1f} / "
+                f"{np.mean(held[f'chord_{phase}_{axis}']):.1f}"
+                for axis in AXES
+            ]
+    return rows
+
+
+def copy_rows():
+    rows = {}
+    for name in SIMULATED:
+        match = read(f"{name}-heldout")["closest_training_match"]
+        for plane in ("xy", "xz", "yz"):
+            rows[f"{name.capitalize()}, {plane}"] = [
+                f"{spread(match[source][plane], 1, 100)}%"
+                for source in ("generated", "heldout")
+            ]
+    return rows
+
+
+def micrograph_rows():
+    results = read("sr-results")
+    real = results["real"]
+
+    def cells(summary):
+        errors = [
+            np.mean([plane[key] for plane in summary["planes"].values()])
+            for key in ("two_point_mae", "chord_tv", "cluster_error")
+        ]
+        return [
+            f"{summary['structure']:.2f}",
+            *(f"{error:.3f}" for error in errors),
+            spread(summary["phase0_fraction"], 3),
+            spread(summary["interface_density"], 4),
+        ]
+
+    return {
+        "Real crops": [
+            *["–"] * 4,
+            spread(real["phase0_fraction"], 3),
+            spread(real["interface_density"], 4),
+        ],
+        "LR, nearest": cells(results["baselines"]["nearest"]),
+        "LR, trilinear": cells(results["baselines"]["linear"]),
+        "SR": cells(results["steps"][str(results["step"])]),
+    }
+
+
+@pytest.mark.parametrize(
+    ("header", "rows"),
+    [
+        ("Material, axis", tortuosity_rows),
+        ("Material, phase", chord_rows),
+        ("Material, plane", copy_rows),
+        ("Volumes", micrograph_rows),
+    ],
+)
+def test_tables_match_the_results(header, rows):
+    assert table(header) == rows()
+
+
+def test_statements_about_heldout_volumes():
+    errors, bruggeman = [], []
+    for name in SIMULATED:
+        results, held = read(f"{name}-results")["sr"], read(f"{name}-heldout")
+        for axis in AXES:
+            error = held["tortuosity_error"][axis]["sr"]
+            reach = stats.t.ppf(0.975, 3) * error["error_sem"]
+            errors.append(error["error_percent"])
+            bruggeman.append(bruggeman_error(held["heldout"], axis))
+            assert abs(error["error_percent"]) + reach < 5
+            # "for the particles all three intervals exclude zero"
+            assert name == "anode" or error["error_percent"] > reach
+
+        def ratio(tau):
+            return f"{tau['z'] / ((tau['y'] + tau['x']) / 2):.2f}"
+
+        generated = results["tortuosity_phase0"]
+        pair = (
+            ratio({axis: generated[axis]["generated"]["mean"] for axis in AXES}),
+            ratio(
+                {axis: np.mean(held["heldout"][f"tortuosity_{axis}"]) for axis in AXES}
             ),
         )
-    ]
-    assert rows.pop("Silicon in largest component") == largest
-    for pair in ("zy", "zx", "yx"):
-        cells = []
-        for stage in ("lr", "sr"):
-            tilt = results[stage]["tilt_phase1"]
-            fake = tilt["generated"][pair]["per_volume"]
-            cells.append(f"{signed(min(fake))} to {signed(max(fake))}")
-            cells.append(", ".join(signed(v) for v in tilt["real"][pair]["per_volume"]))
-        assert rows.pop(f"Graphite tilt balance, d{pair[0]}/d{pair[1]}") == cells
-    assert not rows
-
-
-def test_paper_numbers_match_anode_results():
-    paper = read_paper()
-    results = read_results("anode")
-    lr, sr = results["lr"], results["sr"]
-    assert f"with step {results['lr_best_step']} selected" in paper
-    assert f"with step {results['best_step']} selected" in paper
-
-    def band(stage, phase, source):
-        return f"{stage['profile']['bands'][source][phase][-1]:.3f}"
-
-    assert f"{band(lr, 2, 'generated')} silicon against {band(lr, 2, 'real')}" in paper
-    assert f"({band(lr, 1, 'generated')} against {band(lr, 1, 'real')})" in paper
-    assert f"({band(sr, 2, 'generated')} against {band(sr, 2, 'real')})" in paper
-    silicon = sr["phase_fractions"]["2"]
-    assert (
-        f"{silicon['generated']['mean']:.3f} against {silicon['real']['mean']:.3f}"
-        in paper
-    )
-    assert f"{100 * sr['lr_agreement']['mean']:.1f}% of LR voxels" in paper
-    graphite = sr["phase_fractions"]["1"]["real_values"]
-    assert f"({graphite[0]:.3f} and {graphite[1]:.3f})" in paper
-
-    sections = lr["sections"]
-    assert (
-        f"{sections['structure_xy']:.2f} in xy and "
-        f"{sections['structure_side']:.2f} on the side planes"
-    ) in paper
-    baselines = results["baselines"]
-    assert (
-        f"SR scores {sr['sections']['structure']:.2f} at source resolution, against "
-        f"{baselines['nearest']['sections']['structure']:.2f} and "
-        f"{baselines['linear']['sections']['structure']:.2f}"
-    ) in paper
-
-    def worst(stage):
-        return 100 * max(
-            abs(entry["generated"]["mean"] / entry["real"]["mean"] - 1)
-            for entry in stage["tortuosity_phase0"].values()
+        assert "{} in the generated anode against {}".format(*pair) in PAPER or (
+            "{} against {} in the particles".format(*pair) in PAPER
         )
-
-    assert (
-        f"at most {worst(lr):.1f}% on the LR grid and {worst(sr):.1f}% at source"
-        in paper
+        chords = max(
+            abs(
+                results["chord_mean"][str(phase)][axis]["generated"]["mean"]
+                / np.mean(held["heldout"][f"chord_{phase}_{axis}"])
+                - 1
+            )
+            for phase in range(3)
+            for axis in AXES
+        )
+        assert f"{100 * chords:.1f}% for the {name}" in PAPER
+        assert all(
+            abs(
+                results["phase_fractions"][str(phase)]["generated"]["mean"]
+                - np.mean(held["heldout"][f"fraction_{phase}"])
+            )
+            < 0.005
+            for phase in range(3)
+        )
+        match = held["closest_training_match"]
+        for plane in ("xy", "xz", "yz"):
+            gap = match["generated"][plane]["mean"] - match["heldout"][plane]["mean"]
+            assert gap < 0.001
+    assert min(errors) > 0
+    assert PAPER.count(f"within {max(errors):.1f}%") == 3
+    assert f"at most {max(errors):.1f}%" in PAPER
+    assert f"up to {max(map(abs, bruggeman)):.0f}%" in PAPER
+    assert f"off by {signed(min(bruggeman), 0)}% to {signed(max(bruggeman), 0)}%" in (
+        PAPER
     )
-    assert f"tortuosity within {worst(sr):.1f}%" in paper
 
 
-def test_readme_figures_exist():
+def test_statements_about_structure():
+    anode, particles = (read(f"{name}-results") for name in SIMULATED)
+    bands = anode["sr"]["profile"]["bands"]
+    generated, real = bands["generated"][2], bands["real"][2]
+    assert (
+        f"silicon rises from {generated[0]:.3f} to {generated[-1]:.3f}, "
+        f"against {real[0]:.3f} to {real[-1]:.3f}"
+    ) in PAPER
+
+    def score(volumes):
+        return f"{volumes['sections']['structure']:.2f}"
+
+    (an, a, al), (pn, p, pl) = (
+        (
+            score(results["baselines"]["nearest"]),
+            score(results["sr"]),
+            score(results["baselines"]["linear"]),
+        )
+        for results in (anode, particles)
+    )
+    assert f"from {an} to {a} for the anode and from {pn} to {p}" in PAPER
+    assert f"(trilinear enlargement: {al} and {pl})" in PAPER
+
+    last = [
+        value
+        for phase in (1, 2)
+        for value in (
+            anode["sr"]["profile"]["generated"][phase][-1],
+            anode["sr"]["profile"]["real"][phase][-1],
+        )
+    ]
+    assert (
+        "graphite takes {:.2f} of the section against {:.2f} in the training "
+        "volumes, and silicon {:.2f} against {:.2f}"
+    ).format(*last) in PAPER
+
+    ratios = []
+    for name, results, phase, text in (
+        (
+            "anode",
+            anode,
+            "1",
+            "{} of the graphite after SR, against {} in the held-out volumes and {} in",
+        ),
+        ("particles", particles, "2", "the shares are {}, {} and {}."),
+    ):
+        held = read(f"{name}-heldout")["heldout"][f"largest_component_{phase}"]
+        refined, enlarged = (
+            volumes["largest_component"][phase]["generated"]
+            for volumes in (results["sr"], results["baselines"]["nearest"])
+        )
+        ratios.append(refined["mean"] / np.mean(held))
+        shares = (f"{spread(v, 0, 100)}%" for v in (refined, held, enlarged))
+        assert text.format(*shares) in PAPER
+        # "the 95% confidence intervals of both differences still include zero"
+        error = np.sqrt(refined["std"] ** 2 / 4 + np.var(held, ddof=1) / 4)
+        excess = refined["mean"] - np.mean(held)
+        assert 0 < excess < stats.t.ppf(0.975, 3) * error
+        # "more than half" of the excess, all of it for graphite, arises in SR.
+        assert refined["mean"] - enlarged["mean"] > excess / 2
+    assert enlarged["mean"] > np.mean(held)
+    assert f"up to {max(ratios):.1f} times too large" in PAPER
+
+    # Appendix B: the LR grid.
+    gaps = [
+        100 * (1 - axis["generated"]["mean"] / axis["real"]["mean"])
+        for results in (anode, particles)
+        for axis in results["lr"]["tortuosity_phase0"].values()
+    ]
+    assert f"{min(gaps):.1f}–{max(gaps):.1f}% lower" in PAPER
+    lr = [read("lr-results")["training_minutes"]]
+    sr = [read("sr-results")["training_minutes"]]
+    lr += [results["lr_training_minutes"] for results in (anode, particles)]
+    assert (
+        f"LR took {min(lr):.0f}–{max(lr):.0f} minutes and SR "
+        f"{particles['training_minutes']:.0f}–{max(sr):.0f} minutes"
+    ) in PAPER
+
+
+def test_statements_about_the_micrograph():
+    results = read("sr-results")
+    last = results["steps"][str(results["step"])]
+    tau = {axis: last["tortuosity_phase0"][axis]["mean"] for axis in AXES}
+    values = (spread(last["tortuosity_phase0"][axis], 2) for axis in AXES)
+    assert "{}, {} and {} along z, y and x".format(*values) in PAPER
+    assert f"z value is {100 * (tau['z'] / tau['x'] - 1):.0f}% above" in PAPER
+    assert (
+        f"pore fraction is {last['phase0_fraction']['mean']:.3f} against "
+        f"{results['real']['phase0_fraction']['mean']:.3f}"
+    ) in PAPER
+    assert (
+        f"is {last['interface_density']['mean']:.4f} against "
+        f"{results['real']['interface_density']['mean']:.4f}"
+    ) in PAPER
+    nearest, linear = (
+        results["baselines"][name]["structure"] for name in ("nearest", "linear")
+    )
+    assert (
+        f"section score is {last['structure']:.2f}, against {nearest:.2f} and "
+        f"{linear:.2f}"
+    ) in PAPER
+
+
+def test_statements_about_plane_conditioning():
+    anchor = read("lr-results")["anchor"]
+    center = max(row["index"] for row in anchor["external"])
+    external = [row for row in anchor["external"] if row["index"] == center]
+    internal = anchor["internal"]
+
+    def mean(rows, key):
+        return np.mean([row[key] for row in rows])
+
+    exact, baseline = (100 * mean(external, k) for k in ("exact", "exact_baseline"))
+    assert f"with {exact:.0f}% voxel agreement" in PAPER
+    assert (
+        f"matched in {exact:.1f}% of its voxels, against {baseline:.1f}% for" in PAPER
+    )
+    assert f"volume is matched in {100 * mean(internal, 'exact'):.1f}%" in PAPER
+    near, four, twelve = (
+        100 * np.mean([row["reference"][str(d)]["anchored"] for row in internal])
+        for d in (1, 4, 12)
+    )
+    assert (
+        f"{near:.1f}% one voxel from the plane, {four:.1f}% at four voxels and "
+        f"{twelve:.1f}% at twelve"
+    ) in PAPER
+    free = 100 * np.mean([row["reference"]["12"]["baseline"] for row in internal])
+    assert f"above the {free:.1f}% found there without" in PAPER
+    eight = [row for row in anchor["coverage"] if row["count"] == 8]
+    assert f"agree in {100 * mean(eight, 'free_planes'):.1f}% of voxels" in PAPER
+    assert f"changes {mean(external, 'first_change_ratio'):.2f} times as fast" in PAPER
+    assert (
+        f"against {mean(external, 'first_change_ratio_baseline'):.2f} without" in PAPER
+    )
+    assert f"the value is {mean(internal, 'first_change_ratio'):.2f}." in PAPER
+
+
+def test_figures_and_citations_exist():
+    figures = re.findall(r'<img src="([^"]+)"', PAPER)
+    assert figures
+    assert all((ROOT / "paper" / figure).is_file() for figure in figures)
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     figures = re.findall(r'<img src="([^"]+)"', readme)
     assert "paper/assets/sr-volume.png" in figures
     assert all((ROOT / figure).is_file() for figure in figures)
+
+    body, references = PAPER.split("## References")
+    listed = [int(n) for n in re.findall(r"^\[(\d+)\]", references, re.M)]
+    cited = {
+        int(n)
+        for group in re.findall(r"\[(\d+(?:, \d+)*)\](?!\()", body)
+        for n in group.split(", ")
+    }
+    assert listed == list(range(1, len(listed) + 1))
+    assert cited == set(listed)

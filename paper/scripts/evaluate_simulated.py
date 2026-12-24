@@ -39,13 +39,13 @@ from src.stats.volume import (
 from src.storage import load_volume
 
 DESCRIPTION = (
-    "Evaluate the simulated-anode runs for the paper against the real 3D volumes. "
+    "Evaluate a simulated sample's runs for the paper against its real 3D volumes. "
     "LR volumes are generated over the whole depth and width of the real volumes, "
     "placed over the coating depth by the depth input without a fraction target, "
     "and refined by SR. Both are "
     "compared with the real volumes on their own grid: LR with the real volumes "
     "area-downsampled to the LR grid, SR with them at source resolution. Writes "
-    "anode-results.json to --out and caches the volumes in its cache/; "
+    "<sample>-results.json to --out and caches the volumes in its cache/; "
     "--reuse recomputes the metrics from them."
 )
 # LR volumes to generate, and how many of them SR refines.
@@ -118,7 +118,7 @@ def evaluate(args):
             "linear": compare_volumes(linear, real, phases, full=False),
         },
     }
-    write_results(args.out / "anode-results.json", results)
+    write_results(args.out / f"{api.config.nickname}-results.json", results)
 
 
 def real_volume_paths(data):

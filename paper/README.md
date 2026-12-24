@@ -1,274 +1,267 @@
 <div align="center">
-  <h1>Generating 3D Microstructures from 2D Sections<br>with a Two-Stage Diffusion-GAN</h1>
+  <h1>Pore tortuosity along each axis from 2D sections alone:<br>two-stage diffusion-GAN generation of 3D microstructures</h1>
 </div>
 
 ## Abstract
 
-We present a two-stage diffusion-GAN that learns 3D categorical microstructures from unregistered 2D sections: a low-resolution (LR) stage generates the 3D arrangement, and a super-resolution (SR) stage refines it to the source resolution. Both denoisers are trained only through 2D critics, with losses that penalize differences between the axes of each volume and, for LR, between mirrored diagonal statistics. Each stage's exported step is chosen by a section-structure score normalized by the real data's own sampling noise. On an isotropic binary image, LR volumes match the real pore fraction, percolate in both phases and show no preferred particle tilt, but fall 7% short of the real interface density, and their pore tortuosity is 9–11% higher along one axis than along the other two. SR sections lie 1.6–2.2 times closer to real sections than upsampled LR volumes while keeping the LR arrangement. A second training seed changes the section scores by 13% in LR and 36% in SR. Supplied planes are applied at inference by diffusion posterior sampling without anchor-specific training: a plane is reproduced with about 94% voxel agreement and no seam, and sixteen planes recover 89.6% of a known volume. On a simulated graphite–silicon anode with in-plane flakes and depth-graded silicon, depth-conditioned volumes follow the real depth profile and, against the real 3D volumes, reproduce the strongly anisotropic pore tortuosity within 1.2% and the flake thickness within 1%. They merge silicon particles into spanning bodies, which longer SR training removes, and give every volume the same flake tilt, whereas the two real volumes tilt in opposite directions.
+Transport models of porous electrodes need a three-dimensional microstructure, but most laboratories measure two-dimensional sections. Methods that generate 3D volumes from 2D images are usually judged by section statistics, which do not determine transport in 3D. We test directly whether a generator trained only on 2D label sections reproduces the pore tortuosity factor along each axis. The generator has two stages: a low-resolution denoising diffusion GAN places the phases, and a second one refines them to the source resolution; both see real data only through 2D critics. On two simulated three-phase materials with opposite anisotropy, a graded graphite–silicon anode and a packing of long particles, we compare generated 256³ volumes with four volumes per material that supplied no training section. The training data are all sections of two or four other volumes. The mean tortuosity factor agrees within 2.1% along every axis, and every 95% confidence interval lies within ±5%. The Bruggeman relation, which uses only the porosity, misses by up to 34%. Generated sections are no closer to the training sections than those of the independent volumes are, so the agreement does not come from copying. Contacts between solid particles are less reliable: super-resolution tends to join them, and the largest connected body of a solid phase is on average up to 2.6 times too large. We also apply the method to one segmented micrograph, where no 3D truth exists, and show that a measured plane can be imposed at inference, without retraining, with 95% voxel agreement. All results come from one training run per stage and material.
 
-## Introduction
+## 1. Introduction
 
-Three-dimensional connectivity controls many transport and mechanical properties, but 3D scans are harder to obtain than 2D micrographs. Feature-matching and conditional neural methods reconstruct 3D microstructures from a 2D exemplar [1,2], and SliceGAN [3] learns a volumetric generator from 2D images alone by judging its sections with 2D critics. Diffusion models have since been used for 2D-to-3D expansion [4,5,6], property-conditioned methods control phase fraction or spatial statistics [7,8], and volumetrically supervised methods reconstruct from sparse or surface slices [9,10,11].
+The effective diffusivity of a porous electrode depends on how its pores connect in three dimensions, and limits how fast a battery can be charged [2]. Particle shape and alignment make this resistance directional: in electrodes of flake graphite, the through-plane tortuosity can be several times the in-plane one [1]. Tomography measures the 3D structure, but it is slower, costlier and often less resolved than a polished section under an electron microscope. Generating a representative 3D volume from sections would bring image-based transport modelling to laboratories that have only the sections.
 
-Two problems remain when only 2D sections exist. Section realism is a weak constraint on the volume: a generator can keep every section plausible while choosing an unrealistic 3D arrangement, for example by shearing structure so that only one section plane degrades. And without 3D data there is no direct way to decide which training step to export. Applications also need known planes, such as a measured surface, to be honored without training a conditional model; diffusion inpainting preserves observed regions [12,13], and diffusion posterior sampling (DPS) [17] steers an unconditional model with the gradient of a measurement error on its clean prediction.
+The problem is under-determined. Classical reconstruction matches statistical descriptors of 2D cuts [3], and different 3D structures can share the same descriptors [4, 5]. Learned generators replace chosen descriptors by a trained judge. Transfer learning and adversarial networks reconstruct volumes from single images [6, 7]; SliceGAN trains a 3D generator against 2D discriminators on its sections [8]; diffusion models have since been applied to microstructures in 2D [9] and extended to 3D from 2D training data [10, 11]. These methods can produce convincing sections. What a user of the volume needs, however, is a 3D property, and correct sections do not guarantee it: a sheared structure can look right in two of three planes, and a small bias in pore necks changes the resistance while barely changing the image.
 
-Here a low-resolution (LR) stage generates the 3D arrangement and a super-resolution (SR) stage, trained the same way on frozen LR volumes, refines it to the source resolution. Each is a 3D denoising-diffusion GAN [14,15] trained only through 2D critics on pairs of adjacent diffusion states, with the relativistic loss and burn-in of R3GAN [16], and losses on the whole volume penalize differences between its three axes and between its mirrored diagonals, to discourage shear. The exported step is chosen by a section-structure score computed from 2D data, and known planes are applied at inference by DPS. We test it on an isotropic binary image and on a simulated anode whose flakes lie in one plane and whose composition changes with depth, where real 3D volumes allow direct comparison. The goal is plausible realizations from unregistered 2D sections, not a unique reconstruction.
+We therefore make transport the test. Our contributions are:
 
-## Results
+1. **A two-stage 2D-to-3D generator** in which every real example is a 2D section. It handles any number of phases, sections that differ between planes, and gradients along the coating depth (Section 2).
+2. **A test against 3D truth that the training never saw.** Two simulated materials with opposite anisotropy give known 3D volumes. Tortuosity is compared per axis with held-out volumes, with confidence intervals, and set against a porosity-only estimate and a check for copying (Sections 3.1–3.3).
+3. **An account of where the volumes are wrong**: connectivity of the solid phases, the rows next to a coating surface, and fine debris in a real micrograph (Sections 3.4–3.5).
+4. **Conditioning on a measured plane at inference**, without a condition in training (Section 3.6).
 
-### Two-stage generation from 2D sections
+<p align="center"><img src="assets/overview.png" alt="Three orthogonal label sections, a generated low-resolution volume and its super-resolved version" width="900"></p>
+<p align="center"><em>Figure 1. The method on the simulated anode. Left: the training data are label sections normal to each axis (black: pore, gray: graphite, white: silicon). Center: a generated low-resolution volume. Right: the same volume refined to the source resolution. The volumes are cut open and drawn with depth z upward, so the silicon-rich bottom of the coating is on top.</em></p>
 
-The training data are one 226 × 690 binary image (Figure 1). Random 128² crops supervise all three axes under an isotropy assumption. Each crop is area-downsampled by two for the LR stage, so one LR voxel spans two source pixels. The LR model thus sees a large field of view and learns the arrangement of particles, while the SR model, refining frozen LR volumes back to the source resolution, mostly adds boundary detail consistent with it. The LR stage trained for 10,000 steps (88 minutes on one Apple-silicon GPU) and the SR stage for 5000 steps (3.0 hours).
+## 2. Method
 
-<p align="center">
-  <img src="assets/01-training-data.png" alt="Binary training image with example crop regions" width="680">
-</p>
-<p align="center"><em>Figure 1. Binary training image. Orange boxes are example 128² crops; the middle one is the external anchor. Black: phase 0; gray: phase 1.</em></p>
+### 2.1 Overview
 
-### Training and checkpoint selection
+A volume is an array over depth z and the in-plane axes y and x, with one label per voxel. Training data are label images of sections normal to z (xy), y (xz) and x (yz). They need not come from the same place or meet each other. A plane without images of its own can borrow those of another plane if the material is taken to be isotropic between them.
 
-The selection score falls quickly in the first 1500 steps and more slowly through burn-in, to 3.4 at step 5000; after burn-in it stays between 3.3 and 3.6 and is lowest at step 8500 (Figure 2a). Its components move differently: cluster error falls by a factor of 2.5 over the run, while two-point error, apart from a peak at steps 2000–2500, stays near its step-3000 level and drifts up by about 40% to the end (Figure 2b). The critic separates real from generated pairs increasingly well: the gap between their mean logits widens from about 1.9 at the end of burn-in to 2.6–2.8 from step 8000 on, mostly because real logits rise (Figure 2c). The score stops improving while this gap widens.
+Stage 1 (LR) generates volumes at half the source resolution, which lets a 64³ block cover 128 source pixels and so several particles. Stage 2 (SR) doubles the resolution. Both are 3D denoisers trained against 2D critics. The LR stage is trained first and then frozen.
 
-<p align="center"><img src="assets/lr-training.png" alt="Selection score, its components, and mean critic logits over LR training" width="900"></p>
-<p align="center"><em>Figure 2. LR training. (a) Selection score; lower is better. (b) Its components, averaged over planes and divided by the half-split error of the evaluation crops (Table 1), so their scale differs from (a). (c) Mean critic logit of real and generated pairs, 200-step moving average. Gray: burn-in. Dashed: selected step 8500.</em></p>
+### 2.2 Denoising diffusion GAN
 
-On a second random set of crops (Table 1), the selected step 8500 again scores lowest of the five evaluated steps, 6% below the last step (scores here exceed selection scores, which use fewer crops; Methods). The pore fraction matches the real crops from step 5000 on, so the two-point error is not a phase-fraction offset: the real correlation shape at the generated pore fraction would give a two-point error of 0.0008, of the 0.0063 observed.
+Phases are one-hot vectors scaled to ±1 and noised by a variance-preserving diffusion with ten transitions. Following denoising diffusion GANs [12], the generator $G$, a 3D U-Net, takes the noisy volume $x_{t+1}$, the step $t$ and a random latent $z$, and predicts the phase probabilities $p$ of the clean volume. With $\hat x_0=2p-1$, the Gaussian posterior $q(x_t\mid x_{t+1},\hat x_0)$ [13] gives the next state. A few large steps suffice because the adversarial loss, not a squared error, shapes each transition.
 
-| Step | Structure ↓ | Two-point | Chord | Cluster | Pore fraction | Interface density |
+The critics are 2D. For each plane, sections are cut from the generated pair $(x_t,x_{t+1})$ and compared with real sections noised in the same way. One critic $D$ per plane, which also receives the step $t$, scores such a pair at every scale of an area pyramid down to 16² pixels, and the losses are averaged over the scales. Training uses the regularized relativistic loss of R3GAN [14, 15],
+
+$$
+\mathcal L_D=\mathbb E\big[\operatorname{softplus}\big(D(\tilde x)-D(x)\big)\big]+\frac{\gamma}{2}\,\mathbb E\big[\lVert\nabla_{x_t}D(x)\rVert^2+\lVert\nabla_{x_t}D(\tilde x)\rVert^2\big],
+$$
+
+where $x$ is a real and $\tilde x$ a generated pair, and the generator minimizes the same relativistic term with the roles exchanged. Both penalties are applied at every critic update.
+
+### 2.3 Depth
+
+Coatings are not uniform from surface to current collector. The generator receives the depth of every voxel, as sines and cosines of its position in the coating. Each training volume takes its depth range from a real side section, so generated and real side sections cover the same depths. The critics of the xz and yz planes receive the depth of each image row by projection, that is, as an inner product with their last features [16]. This lets the critic judge whether a structure fits its depth. Sections are flipped only along x and y, never along z, and are not rotated.
+
+### 2.4 Losses on the volume
+
+Two terms complement the critics, which see one section at a time.
+
+*Mirror balance.* A structure $f(y,x-z)$ keeps xy and yz sections realistic but shears every xz section. For each coordinate plane we tabulate the phase pairs $P$ found at a diagonal offset $(a,b)$ and at its mirror image $(a,-b)$, and penalize their difference beyond a tolerance $\epsilon=0.02$:
+
+$$
+\mathcal L_{\text{mirror}}=\mathbb E\big[\max\big(0,\tfrac12\lVert P_{a,b}-P_{a,-b}\rVert_1-\epsilon\big)\big].
+$$
+
+The mirrored axis is always in-plane, so a depth gradient is not penalized. The term assumes a material without a preferred tilt direction.
+
+*Real transitions.* At the last denoising step, the joint phase frequencies at gaps of 1–8 voxels in side sections are matched to those of real sections at the same depths.
+
+### 2.5 Super-resolution
+
+The SR denoiser has the same form and also receives the LR phase fractions. During training it refines a bank of eight volumes from the frozen LR generator, one of which is replaced every ten steps. Its critics compare its sections with real ones at source resolution. A consistency loss keeps the area-downsampled output close to the LR input. Half of the training inputs are noised at a random strength, which is given to the network, so that it can tolerate errors of the first stage; this is the conditioning augmentation of cascaded diffusion [17].
+
+### 2.6 Generation
+
+Volumes larger than a training block are generated as overlapping tiles whose predictions are blended at every step [18]. Every tile knows its depth, so a coating of full thickness is assembled with its gradient.
+
+A measured section can be imposed when a volume is generated. The training has no such condition. Diffusion posterior sampling [19] moves each state along the gradient of the error between the predicted and the measured plane, and, as in RePaint [20], every step but the last is repeated five times with the known voxels replaced by their noised values, so the surroundings can adapt. The last step is free, so the imposed plane is matched closely but not exactly. Target phase fractions can be imposed by the same gradient; no experiment here uses them.
+
+## 3. Results
+
+### 3.1 Tortuosity along each axis against held-out volumes
+
+The two simulated materials are three-phase packings of 256³ voxels with nearly the same porosity but opposite anisotropy. The *anode* holds flat graphite flakes lying in-plane, with silicon spheres that become frequent toward the bottom; its pores are most tortuous along z. The *particles* material holds ellipsoids elongated along z among small spheres; its pores are least tortuous along z. The models were trained on every section, along all three axes, of two anode volumes and four particle volumes. This is far more data than a laboratory usually has, so the test measures what sections can convey, not how few suffice. We then simulated four more volumes of each material with another random seed. No section of these was used in training.
+
+Generated volumes reproduce the directional resistance of the held-out ones (Table 1, Figure 2). The error of the mean is at most 2.1%, and all six 95% confidence intervals lie within ±5%. The ratio of through-plane to mean in-plane tortuosity is 1.67 in the generated anode against 1.66 in the held-out one, and 0.78 against 0.79 in the particles. The Bruggeman relation, $\tau=\varepsilon^{-1/2}$ for porosity $\varepsilon$, gives nearly the same value for both materials and all axes, and is off by −34% to +15%. The right porosity is therefore not enough; the direction of the particles must be right too.
+
+The errors are small but not all zero. All six means lie above the held-out ones, and for the particles all three intervals exclude zero.
+
+| Material, axis | Generated | Held-out | Error, SR [95% CI] | LR error | Bruggeman |
+|---|---:|---:|---:|---:|---:|
+| Anode, z | 2.082 ± 0.010 | 2.061 ± 0.031 | +1.0% [−1.5, +3.5] | +0.5% | −34.3% |
+| Anode, y | 1.249 ± 0.005 | 1.239 ± 0.008 | +0.8% [−0.4, +2.0] | +1.4% | +9.3% |
+| Anode, x | 1.240 ± 0.007 | 1.239 ± 0.007 | +0.1% [−1.1, +1.4] | +1.8% | +9.4% |
+| Particles, z | 1.188 ± 0.003 | 1.179 ± 0.002 | +0.7% [+0.2, +1.3] | +1.3% | +14.9% |
+| Particles, y | 1.522 ± 0.007 | 1.502 ± 0.004 | +1.3% [+0.4, +2.2] | +2.2% | −9.8% |
+| Particles, x | 1.533 ± 0.002 | 1.502 ± 0.006 | +2.1% [+1.4, +2.7] | +2.8% | −9.7% |
+
+<p align="center"><em>Table 1. Pore tortuosity factor of 256³ volumes: mean ± standard deviation over four generated and four held-out volumes. Error: difference of the means, with its 95% confidence interval. LR error: the generated LR volumes enlarged by nearest-neighbor upsampling, without the SR stage. Bruggeman: error of the porosity-only estimate.</em></p>
+
+<p align="center"><img src="assets/tortuosity.png" alt="Pore tortuosity factor per axis for held-out, training and generated volumes of both materials, and the error against held-out volumes" width="900"></p>
+<p align="center"><em>Figure 2. (a, b) Pore tortuosity factor along each axis. Open circles: single real volumes; filled: mean ± standard deviation of four generated volumes; dashed: Bruggeman estimate. (c) Error of the generated mean against the held-out mean; bars: 95% confidence interval; shaded: ±5%.</em></p>
+
+### 3.2 The structure behind the agreement
+
+The sections show the features that set the transport: flat flakes and graded silicon in the anode, upright ellipsoids among spheres in the particles (Figures 3 and 4). Phase fractions agree with the held-out volumes within 0.005 in absolute value. Mean chord lengths, the run lengths of a phase along an axis, agree with the held-out volumes within 6.4% for the anode and 2.4% for the particles (Table 2).
+
+The anode also follows the depth profile of the training volumes, although no profile is given at generation (Figure 5): over eight depth bands, silicon rises from 0.002 to 0.170, against 0.000 to 0.180 in the training volumes. The last rows are an exception. In the bottom row, graphite takes 0.35 of the section against 0.25 in the training volumes, and silicon 0.14 against 0.21.
+
+| Material, phase | z | y | x |
+|---|---:|---:|---:|
+| Anode, pore | 12.1 / 12.5 | 24.5 / 26.2 | 25.1 / 26.3 |
+| Anode, graphite | 10.1 / 10.3 | 23.5 / 24.9 | 24.0 / 24.9 |
+| Anode, silicon | 12.3 / 12.3 | 12.3 / 12.8 | 12.7 / 12.8 |
+| Particles, pore | 31.4 / 31.9 | 18.8 / 18.8 | 18.7 / 18.9 |
+| Particles, small spheres | 13.0 / 13.1 | 13.2 / 13.0 | 13.0 / 13.0 |
+| Particles, long ellipsoids | 43.9 / 44.6 | 16.9 / 17.4 | 17.1 / 17.3 |
+
+<p align="center"><em>Table 2. Mean chord length in source pixels, generated / held-out, four volumes each.</em></p>
+
+<p align="center"><img src="assets/anode-sections.png" alt="Sections of a real, a generated low-resolution and a super-resolved anode volume" width="900"></p>
+<p align="center"><em>Figure 3. Anode. Sections of a training volume, a generated LR volume and its SR refinement. Black: pore; gray: graphite; white: silicon.</em></p>
+
+<p align="center"><img src="assets/particles-sections.png" alt="Sections of a real, a generated low-resolution and a super-resolved particles volume" width="900"></p>
+<p align="center"><img src="assets/particles-volume.png" alt="A real and a generated particles volume, cut open" width="720"></p>
+<p align="center"><em>Figure 4. Particles. Top: as Figure 3; gray: small spheres; white: long ellipsoids. Bottom: a training volume and a generated one, cut open.</em></p>
+
+<p align="center"><img src="assets/anode-profile.png" alt="Phase fraction of the anode along depth for real, LR and SR volumes" width="900"></p>
+<p align="center"><em>Figure 5. Anode phase fractions along depth. Real: mean of the two training volumes. Shading: ±1 standard deviation over generated volumes.</em></p>
+
+### 3.3 The volumes are not copies
+
+A generator trained on few volumes could match them by reproducing their sections. For patches of 128² pixels we searched all training sections of the same plane, over all shifts and the flips used in training, for the best voxel agreement, and did the same with patches of the held-out volumes, which cannot be copies. Generated patches reach 60–68% on average, depending on material and plane, and held-out patches 60–69% (Table 3). In no plane do generated patches lie closer to the training data by more than 0.1 percentage points.
+
+| Material, plane | Generated | Held-out |
+|---|---:|---:|
+| Anode, xy | 68.5 ± 3.2% | 68.9 ± 3.2% |
+| Anode, xz | 60.5 ± 1.1% | 60.5 ± 1.6% |
+| Anode, yz | 60.4 ± 1.2% | 60.7 ± 1.6% |
+| Particles, xy | 60.1 ± 1.7% | 60.1 ± 1.4% |
+| Particles, xz | 66.6 ± 2.7% | 68.3 ± 2.8% |
+| Particles, yz | 66.2 ± 1.8% | 67.9 ± 2.4% |
+
+<p align="center"><em>Table 3. Agreement of a 128² patch with its best match among all training sections; mean ± standard deviation over 32 patches per plane.</em></p>
+
+### 3.4 What each stage contributes, and what remains wrong
+
+**Super-resolution mainly corrects the sections.** Simple nearest-neighbor enlargement of the LR volumes already gives tortuosity within 2.8% (Table 1), so the transport is largely decided in the first stage. SR reduces the error along five of the six axes. Its larger effect is on the section structure. We measure this by a score that averages the errors in two-point correlation, chord lengths and pore or particle clusters, each divided by the difference between real volumes, so that 1 means as different as two sets of real volumes. SR lowers it from 2.91 to 1.14 for the anode and from 6.56 to 4.67 for the particles (trilinear enlargement: 2.07 and 6.08). The anode sections thus come close to the spread between real volumes. The particle sections do not: the four real volumes are so alike that small errors score high.
+
+**Super-resolution also joins solid particles.** The largest connected body holds 21 ± 4% of the graphite after SR, against 11 ± 6% in the held-out volumes and 9 ± 2% in the enlarged LR volumes. For the long ellipsoids the shares are 12 ± 5%, 5 ± 1% and 8 ± 4%. The excess of the graphite thus arises entirely in SR, and more than half of that of the ellipsoids. The share varies widely between volumes, and with four volumes on each side the 95% confidence intervals of both differences still include zero, but the direction is the same in both materials, and merged graphite flakes and distorted or merged silicon particles are visible in Figure 3. The pore phase is a single connected network throughout, so this need not affect pore transport, but conduction through the solid could be overestimated. The volumes should not be used for solid-phase transport without checking the contacts.
+
+### 3.5 A segmented micrograph
+
+The third data set is one two-phase micrograph of 690 × 226 pixels, whose bright phase we treat as solid (Figure 6). It supplies all three planes, which assumes that the material looks the same in every direction. No 3D measurement exists, so only sections can be judged.
+
+At source resolution, the pore fraction is 0.372 against 0.365 in real crops from the same depths, and the interface density, the share of neighboring voxels with different phases, is 0.0627 against 0.0629. The section score is 3.02, against 10.52 and 7.06 for nearest-neighbor and trilinear enlargement of the LR volumes (Table 4). The remaining distance is visible: the model draws the rounded particles and the pore network, but renders the fine debris of the micrograph as torn, streaked edges and leaves some particles merged.
+
+The generated pore tortuosity factor is 2.01 ± 0.07, 1.89 ± 0.06 and 1.83 ± 0.06 along z, y and x. Since one image supplied all planes, similar values were expected; the z value is 10% above the x value, and without a 3D measurement we cannot say whether this reflects the depth variation in the image or an error of the model. We report these values as predictions, not as validated properties.
+
+| Volumes | Score ↓ | Two-point | Chord | Cluster | Pore fraction | Interface density |
 |---|---:|---:|---:|---:|---:|---:|
-| Real crops | — | — | — | — | 0.367 ± 0.050 | 0.1227 ± 0.0071 |
-| 2500 | 6.20 | 0.0120 | 0.0870 | 0.434 | 0.380 ± 0.005 | 0.1127 ± 0.0010 |
-| 5000 | 4.87 | 0.0049 | 0.0876 | 0.342 | 0.367 ± 0.007 | 0.1122 ± 0.0013 |
-| 7500 | 4.66 | 0.0061 | 0.0891 | 0.309 | 0.367 ± 0.007 | 0.1146 ± 0.0019 |
-| **8500 (selected)** | **4.50** | 0.0063 | 0.0874 | 0.293 | 0.367 ± 0.007 | 0.1144 ± 0.0018 |
-| 10000 (last) | 4.81 | 0.0067 | 0.0935 | 0.313 | 0.370 ± 0.006 | 0.1136 ± 0.0017 |
+| Real crops | – | – | – | – | 0.365 ± 0.051 | 0.0629 ± 0.0046 |
+| LR, nearest | 10.52 | 0.012 | 0.499 | 0.296 | 0.356 ± 0.006 | 0.0579 ± 0.0010 |
+| LR, trilinear | 7.06 | 0.015 | 0.139 | 0.476 | 0.354 ± 0.006 | 0.0561 ± 0.0010 |
+| SR | 3.02 | 0.006 | 0.067 | 0.193 | 0.372 ± 0.007 | 0.0627 ± 0.0011 |
 
-<p align="center"><em>Table 1. Section errors of 16 volumes per step against a second random set of 128 real crops, averaged over the three planes. ± is one standard deviation, over crops for real values and over volumes for generated ones.</em></p>
+<p align="center"><em>Table 4. Micrograph: sections of sixteen 128³ volumes against 128 real crops at the same depths. Score as in Section 3.4, but relative to the difference between two halves of the crops. ± is one standard deviation, over crops or volumes.</em></p>
 
-### Microstructure of generated volumes
+<p align="center"><img src="assets/01-training-data.png" alt="Segmented micrograph with three example crops" width="690"></p>
+<p align="center"><img src="assets/sr-sections.png" alt="Real crops and center sections of a generated volume enlarged by nearest-neighbor and trilinear upsampling and by the SR stage" width="620"></p>
+<p align="center"><em>Figure 6. Top: the micrograph, the only training image, with 128² example crops. Below: real crops, and the center sections of one generated volume after nearest-neighbor, trilinear and learned upsampling.</em></p>
 
-The sections of the selected step reproduce rounded solid particles separated by a connected pore network (Figures 3 and 4), but the interface density is 6.8% below the real crops', whose own standard deviation across crops is 5.8% of the mean. Both phases percolate along every axis (99.9% of pore and 98.0% of solid voxels lie in spanning components). No measured 3D volume exists, so the 3D measures are judged against the isotropic, mirror-symmetric structure assumed in training. The mirror symmetry is met: solid particles show no preferred tilt (balances −0.01, −0.07 and 0.03 in the zy, zx and yx planes over 194–198 particles, where a mirror-symmetric structure gives 0; every mean slope lies within 0.4 standard errors of 0). The isotropy is met only in part: pore tortuosity is 2.09 ± 0.06, 2.27 ± 0.18, and 2.04 ± 0.08 along z, y, and x, so z and x agree within 3% while y is 9–11% higher and varies twice as much between volumes.
+### 3.6 Imposing a measured plane
 
-<p align="center"><img src="assets/02-generated-volume.png" alt="Generated LR 64-cubed volume with one octant removed" width="470"></p>
-<p align="center"><em>Figure 3. Unconditional 64³ LR sample at step 8500 with one octant removed.</em></p>
+We tested plane conditioning on the LR model of the micrograph (Figure 7). A crop of the micrograph imposed at the center of a 64³ volume is matched in 95.0% of its voxels, against 54.7% for the same noise without conditioning. A plane taken from another generated volume is matched in 96.6%.
 
-<p align="center"><img src="assets/03-generated-slices.png" alt="Three real LR crops and the three orthogonal center sections of a generated volume" width="700"></p>
-<p align="center"><em>Figure 4. Top: real crops on the LR grid. Bottom: center sections of the volume in Figure 3.</em></p>
+The influence reaches into the volume. With planes from a known generated volume, agreement with that volume is 87.1% one voxel from the plane, 73.9% at four voxels and 66.4% at twelve, still above the 55.1% found there without conditioning. With eight planes given out of 64, the unconditioned planes between them agree in 89.2% of voxels. This suggests that sections spaced a few voxels apart, as from serial sectioning, could be completed into a volume, but we did not test it with real sections.
 
-### Plane anchors
+The joint is not perfect. Next to the micrograph crop, the structure changes 1.25 times as fast as between ordinary neighboring sections, against 0.91 without conditioning: a slight seam. For planes from the model itself the value is 0.92.
 
-DPS raises agreement on the anchored plane from 53–55%, the chance agreement of unrelated sections at this pore fraction, to 94.3% for internal planes and 93.6% for the real external section (Table 2, Figure 5a–c). The external section is a real image rather than a model sample, yet it is matched nearly as well, also at the first section of the output (94.1%), which has generated structure on both sides because generation samples an 8-voxel margin around the output. Pool4 similarity is less than one point above exact agreement, so the remaining errors are not small boundary shifts but particles or necks placed differently.
+<p align="center"><img src="assets/lr-anchor.png" alt="A micrograph crop imposed on a generated volume, and agreement with a known volume against distance and number of planes" width="900"></p>
+<p align="center"><em>Figure 7. Plane conditioning. (a) Micrograph crop; (b) the generated plane at its position; (c) the same position without conditioning; right: sections at distance d. (d) Agreement with a known volume against the distance from one imposed plane; shading: ±1 standard deviation over 24 cases. (e) Agreement as more planes are imposed.</em></p>
 
-| Anchor | Cases | Exact, no guidance | Exact, DPS ↑ | Pool4, DPS ↑ | First change, DPS | First change, baseline | Flicker / baseline |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Internal | 24 | 53.2 ± 3.6% | 94.3 ± 1.2% | 94.9 ± 1.1% | 0.64 ± 0.11 | 0.99 ± 0.13 | 1.68 ± 0.77 |
-| External, center | 8 | 53.1 ± 2.9% | 93.6 ± 0.8% | 94.5 ± 0.9% | 0.59 ± 0.07 | 0.97 ± 0.12 | 1.73 ± 0.65 |
-| External, boundary | 8 | 54.9 ± 2.8% | 94.1 ± 0.4% | 95.0 ± 0.4% | 0.61 ± 0.07 | 1.01 ± 0.16 | 1.16 ± 0.21 |
+## 4. Discussion
 
-<p align="center"><em>Table 2. Single-plane anchors at the selected step.</em></p>
+For two materials with opposite anisotropy, 2D sections carried enough information for a generator to reproduce the pore tortuosity factor along each axis within 2.1%. For comparison, assuming Bruggeman behavior would underestimate the through-plane tortuosity of the anode by a third. The test asks for more than plausible images: the property was never shown to the model, the reference volumes were unseen, and a model with a fixed directional bias would fail on one of the two materials.
 
-The anchor creates no seam: next to every kind of anchor, sections change less than ordinary adjacent sections (first change 0.59–0.64 against 0.97–1.01 for the baseline), consistent with DPS pulling the neighbors toward a structure compatible with the anchor. Flicker rises by a sixth to three-quarters, with a wide spread between cases, so the change rate varies more along the volume.
+Why should sections suffice, when the problem is under-determined in general? Sections in three orthogonal planes show the size, elongation and alignment of convex particles directly. We expect pore tortuosity at these porosities to depend mostly on this information. Contacts between particles are different: they are features of a few voxels, small errors create or remove them, and our second stage adds too many. One possible reason is that a section seldom cuts through a contact, so the critics see little evidence of an error; we did not test this. The pattern suggests a rule for use: trust pore properties governed by particle shape and packing, and verify those governed by contacts.
 
-The anchor's 3D information reaches a few voxels (Figure 5d). Agreement with the internal reference falls from 94.3% on the plane to 85.0% one voxel away, 62.0% at four, and 57.2% at twelve, approaching the 53–54% of unrelated volumes. The far field, however, is not the baseline volume, because the gradient moves the whole noisy state (Methods).
+**Limitations.** Each result comes from one training run per stage and material. The confidence intervals cover the variation between volumes, not between training runs, so a retrained model could differ more than they suggest. We did not remove components one at a time, so we cannot attribute the result to any single loss or architectural choice, and we did not retrain a published method such as SliceGAN on these data, so we make no claim of superiority. The 3D truth is simulated: ellipsoids with random placement are simpler than real particles, and the sections are free of segmentation errors. The simulated materials provided many sections (512 and 1024 per plane), covering the training volumes completely, while the micrograph case, with a single image, has no 3D truth; accuracy with few sections and known truth is untested. Plane conditioning was tested only on the LR model of the micrograph, with crops of its own training image. The next steps are repeated training, a retrained baseline, and a real electrode with both sections and tomography.
 
-<p align="center"><img src="assets/lr-anchor.png" alt="External anchor example and agreement curves for internal anchors and nested anchors" width="900"></p>
-<p align="center"><em>Figure 5. Plane anchors. (a) Real external section; (b) generated plane at the anchored coordinate; (c) the same coordinate without guidance; right: sections at distance d from the anchor. (d) Agreement with a known reference against distance from one anchored plane; shading: ±1 SD over the 24 cases. (e) Agreement with a known reference as nested planes are anchored.</em></p>
+## 5. Conclusion
 
-More planes recover more of a known volume (Figure 5e): agreement rises from 54.1% with no anchors to 77.7% with eight planes and 89.6% with sixteen, and unanchored planes follow closely, so the gain is not only the anchored planes themselves. Beyond sixteen planes the curve levels off near 93%, slightly below single-plane accuracy; with all 64 planes anchored, the anchored planes themselves agree to 91.8%.
+A two-stage diffusion GAN trained only on 2D label sections generates 3D volumes whose pore tortuosity factor matches unseen volumes within 2.1% along every axis, for a flake-like and a columnar material. The volumes are not copies of the training sections, and measured planes can be imposed without retraining. Contacts between solid particles tend to be overestimated after super-resolution and must be checked before solid-phase transport is computed. Judging 2D-to-3D generators by a directional transport property on unseen volumes, rather than by sections alone, makes both the success and this failure visible.
 
-### Super-resolution
+## Appendix A. Data and implementation
 
-The SR selection score rose slightly over the first 1500 steps, then fell at every evaluation from step 2000 on and was lowest at the last step, 5000 (Figure 6a), which also beats step 2500, the only other saved step, on the second crop set (Table 3). As in LR, a longer run might score lower; the anode below tests this. Real and generated critic logits fall together, about 0.3–0.4 apart throughout (Figure 6c), so the widening gap seen in LR does not appear within these steps. As the score falls, the downsampled output moves away from its LR input (Figure 6b): SR improves its sections partly by changing the coarse structure it is given.
+**Simulated materials.** Ellipsoids are placed at random without overlap in volumes that are periodic along y and x. *Anode:* oblate graphite flakes (radius 24 pixels, aspect ratio 0.3, normals tilted from z with a standard deviation of 15°) with target fractions falling from 0.45 to 0.22 over depth, and silicon spheres (radius 10) rising from 0 to 0.20; sizes vary with a relative spread of 0.2. *Particles:* ellipsoids elongated threefold along z (fraction 0.33) and spheres of radius 10.25 (fraction 0.12). All 256 sections per axis of each training volume are training images. Training used seed 0, held-out volumes seed 1.
 
-<p align="center"><img src="assets/sr-training.png" alt="SR selection score, mismatch with the LR input, and mean critic logits over SR training" width="900"></p>
-<p align="center"><em>Figure 6. SR training. (a) Selection score at source resolution; lower is better. (b) Mean squared difference between the area-downsampled output and the LR input on the selection inputs. (c) Mean critic logit of real and generated pairs, 200-step moving average. Gray: burn-in. Dashed: selected step 5000.</em></p>
+**Micrograph.** The provenance and pixel size of the image are unknown to us, so lengths are in pixels.
 
-At source resolution, SR sections score well below nearest-neighbour and trilinear upsampling of the same LR volumes (Table 3, Figure 7). Nearest upsampling keeps the two-voxel steps of the LR grid, which the chord distribution penalizes; trilinear upsampling smooths the steps but raises the cluster error. SR lowers the chord error to less than a fifth of nearest upsampling's and the cluster error slightly below it. Like both upsamplings, it shows about two-fifths fewer separate pore regions per section than real crops, a deficit of its LR inputs, and it splits the solid into 20% more regions than real crops (nearest: 4% fewer), visible as small specks in Figure 7. The interface density falls 2.6% short of the real crops', whereas the upsamplings fall 11% and 13% short. SR sections are not indistinguishable from real ones: chord and cluster errors remain about four and ten times the real half-split error.
+**Networks.** The denoisers have channel widths 16, 32, 64, 64 (about 1.85 million parameters). Critics are residual networks without normalization, with widths 32–256 in LR (about 2.05 million parameters each) and 32–128 in SR (0.54 million each).
 
-| Volumes | Structure ↓ | Two-point | Chord | Cluster | Pore fraction | Interface density | LR agreement |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| Real crops | — | — | — | — | 0.368 ± 0.050 | 0.0635 ± 0.0043 | — |
-| LR, nearest | 11.19 | 0.0069 | 0.5004 | 0.349 | 0.367 ± 0.007 | 0.0567 ± 0.0009 | 100% |
-| LR, trilinear | 8.37 | 0.0074 | 0.1574 | 0.524 | 0.366 ± 0.007 | 0.0553 ± 0.0008 | 99.1% |
-| SR, step 2500 | 8.14 | 0.0061 | 0.0975 | 0.587 | 0.367 ± 0.007 | 0.0595 ± 0.0009 | 98.8% |
-| **SR, step 5000 (selected)** | **5.19** | 0.0069 | 0.0901 | 0.321 | 0.364 ± 0.008 | 0.0618 ± 0.0011 | 98.5% |
+**Training.** Crops of 128² source pixels are area-downsampled to 64² for LR. Each step generates one volume and scores 16 (LR) or 8 (SR) sections per plane. We use Adam with $\beta_1=0$, learning rate $2\times10^{-4}$ and $\gamma=0.5$. Over the first quarter of training a cosine schedule lowers the learning rate to a quarter and $\gamma$ to a tenth, raises $\beta_2$ from 0.9 to 0.99, and lengthens the average of the weights to a decay of 0.999. Loss weights are 10 for mirror balance and consistency (tolerance 0.005) and 0.1 for real transitions. LR trains for 20,000 and SR for 10,000 steps. The averaged weights of the last step are used in every case; no checkpoint was selected by its score. On one Apple GPU, LR took 128–247 minutes and SR 173–441 minutes, the shorter times with the faster code described next.
 
-<p align="center"><em>Table 3. Section errors at source resolution of 16 HR volumes, all refined from the LR volumes of Table 1's selected step, against the crops of Table 1 at source resolution; averages and ± as in Table 1.</em></p>
+**Code versions.** Both stages of the micrograph and the anode LR stage were trained before the code was made faster on Apple GPUs, and both stages of the particles after it. The faster version was written to give the same results. The anode SR run stopped at step 4,162 and was resumed from its checkpoint with the faster version.
 
-<p align="center"><img src="assets/sr-sections.png" alt="Real crops at source resolution and center sections of one LR volume upsampled by nearest and trilinear interpolation and refined by SR" width="640"></p>
-<p align="center"><em>Figure 7. Top: real crops at source resolution. Below: center sections of one LR volume after nearest-neighbour and trilinear upsampling, and after SR.</em></p>
+<p align="center"><img src="assets/lr-training.png" alt="Section score, its components and critic outputs during LR training" width="900"></p>
+<p align="center"><img src="assets/sr-training.png" alt="Section score, mismatch with the LR input and critic outputs during SR training" width="900"></p>
+<p align="center"><em>Figure A1. Training on the micrograph; top: LR, bottom: SR. The scores are those logged in training, on fewer crops than Table 4, and are not comparable with it. Gray: the initial schedule. SR drifts from its LR input as training proceeds (b, bottom).</em></p>
 
-SR keeps the arrangement chosen by LR. Downsampled back to the LR grid, 98.5% of LR voxels keep their LR phase, and SR changes 5.1% of HR voxels relative to nearest upsampling. Two SR seeds on the same LR input differ in 3.2% of voxels, so part of what SR adds is set by its LR input and part varies between samples. Both phases still percolate along every axis (99.9% of pore and 98.2% of solid voxels lie in spanning components). Pore tortuosity is 1.89 ± 0.05, 1.98 ± 0.13, and 1.81 ± 0.06 along z, y, and x, 3–6% below nearest-upsampled LR volumes on the same grid (1.96, 2.11, 1.91) at an unchanged pore fraction, and keeps the higher value along y (Figure 8).
+## Appendix B. Evaluation
 
-<p align="center"><img src="assets/sr-volume.png" alt="Generated HR 128-cubed volume with one octant removed" width="470"></p>
-<p align="center"><em>Figure 8. SR refinement of the volume in Figure 3 to 128³ voxels, one voxel per source pixel, with one octant removed.</em></p>
+**Volumes.** For each simulated material, eight LR volumes of 128³ voxels were generated from seeds 0–7, covering the full depth, and the first four were refined to 256³. No volume was discarded. No target fraction or profile was given.
 
-### Run-to-run spread
+**Tortuosity factor.** $\tau$ is defined by $D_{\text{eff}}=D\,\varepsilon/\tau$ and computed for steady diffusion through the pore phase between opposite faces with TauFactor [21, 22]. Generated and real volumes are solved at the same size and resolution.
 
-The runs above are one training run per stage. Retraining with another training seed and the same settings gives a different score: a second LR run scores 3.92 against 4.50, and a second SR run on the same LR volumes scores 3.33 against 5.19 (trilinear upsampling of these volumes: 8.37). The second LR run also passes the 3D checks above (interface density 3.5% below real, lowest percolation 0.977, internal anchors 95.6%). SR varies more although its input is fixed, so a single SR run fixes the reported SR numbers only to within about a third.
+**Confidence intervals.** The standard error of a difference combines the variances of the four generated and the four held-out volumes. Intervals use Student's t with three degrees of freedom, the smallest number the comparison allows, which makes them conservative. Each interval is for one axis, without correction for multiple comparisons.
 
-### An anisotropic, depth-graded structure
+**LR grid.** Compared at their own resolution with area-downsampled training volumes, LR volumes have a tortuosity factor 0.5–3.7% lower. The comparison is less direct than the one at source resolution, because averaging a volume over 2³ voxels differs from averaging sections over 2² pixels, on which LR was trained. We therefore draw conclusions only at source resolution.
 
-The second test case is a simulated graphite–silicon anode for which real 3D volumes exist (Figure 9). Graphite flakes are oblate and lie roughly in the xy plane, and silicon spheres fill part of the pore space with a fraction that rises from 0 at z = 0 to about 0.3 at the far face. Sections of two simulated 256³ volumes are the training data; the volumes themselves are never shown to the model and serve as ground truth. Separate critics judge xy and side sections, both stages are conditioned on depth, and LR also on the phase-fraction profile along depth (Methods). The LR stage trained for 10,000 steps, with step 8500 selected, and the SR stage for 5000 steps, with step 4500 selected. Generated volumes are compared with the real volumes on the LR grid and at source resolution (Methods).
+**Section score.** Two-point correlation functions are compared at lags up to 16 voxels, chord-length distributions by total variation, and connected regions by their density and size. For the micrograph, volumes start at sixteen depths spread evenly over the image, and the real crops are taken at the same depths.
 
-<p align="center"><img src="assets/anode-volume.png" alt="Real and generated 256-cubed anode volumes with depth drawn upward and one octant removed" width="800"></p>
-<p align="center"><em>Figure 9. A real anode volume and an SR volume at source resolution, depth z drawn upward, with one octant removed. Black: pore; gray: graphite; light: silicon.</em></p>
+**Plane conditioning.** Planes from generated volumes: 24 cases (eight seeds, three axes). Micrograph crop: eight seeds at the central position. Multiple planes: four seeds.
 
-Both stages follow the real depth profile (Figure 10). LR receives this profile as its condition, so its agreement shows that the condition is honored, not that the profile is learned. It falls short at the deep end: in the deepest eighth of the depth, LR volumes hold 0.203 silicon against 0.255 for the real volumes on the LR grid, and more graphite (0.299 against 0.266). SR, which receives the depth but no profile, recovers part of this silicon (0.221 against 0.261) while keeping 96.8% of LR voxels in their LR phase; its overall silicon fraction is 0.072 against 0.078.
+## Code and data availability
 
-<p align="center"><img src="assets/anode-profile.png" alt="Pore, graphite and silicon fractions against depth for real, LR and SR volumes" width="900"></p>
-<p align="center"><em>Figure 10. Phase fraction of each xy section against depth. Real: mean of the two real volumes at source resolution; LR and SR: mean over generated volumes, shading ±1 SD.</em></p>
-
-Sections are compared with the real sections at matching depths, and each error is divided by the error between the sections of the two real volumes, a coarse scale because these volumes differ in graphite fraction (0.395 and 0.365). On this scale LR scores 1.04 in xy and 0.87 on the side planes: its two-point and chord errors lie below the difference between the two real volumes, its cluster error 1.5–2.1 times this difference. SR scores 1.67 at source resolution, against 2.14 and 1.96 for nearest and trilinear upsampling, a smaller gain over upsampling than for the isotropic sample. The sections show what these averages hide (Figure 11): generated silicon forms irregular, partly elongated and merged bodies instead of separate spheres, and generated flakes are visibly tilted in yz sections.
-
-<p align="center"><img src="assets/anode-sections.png" alt="Real, real on the LR grid, LR and SR anode sections in xy at two depths and in xz and yz" width="900"></p>
-<p align="center"><em>Figure 11. Anode sections: xy at two depths (in source pixels) and the center xz and yz sections, of one real volume at source resolution and on the LR grid, and of one LR volume and its SR refinement. Area downsampling leaves exact ties at flake faces, broken at random, which speckles real xy sections on the LR grid.</em></p>
-
-The real volumes allow direct 3D comparison (Table 4). Flakes lying in xy make pore transport much harder along z than along y or x, and the generated volumes reproduce this anisotropy: their pore tortuosity differs from the real values by at most 3.2% on the LR grid and 1.2% at source resolution, where the two real volumes themselves differ by about 10% along z. The flake thickness, the mean graphite chord along z, is within 1% of real on both grids, and lateral graphite chords within 7%. Silicon chords are 8–19% too long on the LR grid but within 4% at source resolution. Silicon connectivity, however, is wrong: in SR volumes 61% of the silicon lies in one component that spans y and x, whereas in the real volumes the largest component holds 5–6% and none spans an axis. As in the real volumes, pore percolates along every axis and graphite does not span the depth, but graphite also spans laterally less often (4–9% of graphite voxels against 30%).
-
-| Measure | LR | Real, LR grid | SR | Real |
-|---|---:|---:|---:|---:|
-| Pore tortuosity, z | 2.16 ± 0.01 | 2.23 | 2.01 ± 0.01 | 2.01 |
-| Pore tortuosity, y | 1.45 ± 0.01 | 1.46 | 1.32 ± 0.01 | 1.31 |
-| Pore tortuosity, x | 1.36 ± 0.01 | 1.36 | 1.26 ± 0.01 | 1.24 |
-| Graphite chord, z | 4.40 ± 0.03 | 4.37 | 8.52 ± 0.05 | 8.46 |
-| Graphite chord, y | 8.42 ± 0.09 | 7.86 | 17.15 ± 0.27 | 17.38 |
-| Graphite chord, x | 9.92 ± 0.09 | 9.34 | 20.67 ± 0.27 | 21.29 |
-| Silicon chord, z | 4.55 ± 0.04 | 3.84 | 8.35 ± 0.03 | 8.06 |
-| Silicon chord, y | 4.26 ± 0.05 | 3.96 | 8.28 ± 0.08 | 8.31 |
-| Silicon chord, x | 4.40 ± 0.05 | 3.96 | 8.38 ± 0.02 | 8.30 |
-| Silicon in largest component | 0.59 | 0.42, 0.15 | 0.61 | 0.06, 0.05 |
-| Graphite tilt balance, dz/dy | 0.35 to 0.51 | −0.10, 0.69 | 0.46 to 0.55 | −0.06, 0.70 |
-| Graphite tilt balance, dz/dx | −0.42 to −0.26 | 0.65, −0.56 | −0.36 to −0.30 | 0.66, −0.51 |
-| Graphite tilt balance, dy/dx | −0.20 to −0.11 | −0.61, −0.40 | −0.21 to −0.12 | −0.68, −0.36 |
-
-<p align="center"><em>Table 4. 3D measures of 8 LR and 4 SR volumes against the two real volumes on the same grid; chords are mean run lengths in voxels of that grid. ± is one standard deviation over generated volumes; real values are means of the two volumes, except the last four rows, which give each real volume. Tilt balances of generated volumes are the range over volumes.</em></p>
-
-### Silicon particles and flake tilt
-
-Two follow-up experiments probe the anode's errors. For silicon, the real volumes, area-downsampled to the LR grid, were refined by the SR model. The largest silicon component then holds 21–54% of the silicon, more than on the LR grid itself (42% and 15%), so SR does not separate spheres that the LR grid merges, and the LR inputs are not the only cause. Continuing the same SR run from step 5000 to 10,000, with no other change, separates them: on the same four LR volumes, the largest component falls from 61% to 19% at step 7500 and to 7.5% at step 10,000, against 5–6% real; silicon no longer spans y or x, the section score falls from 1.66 to 1.56, and tortuosity and flake thickness stay within 1.2% of real. This is one run, and the results above keep the 5000-step setting.
-
-For the flake tilt, the two real volumes tilt in opposite directions (Table 4), because the simulation draws each volume's flake rotations anew; the pooled real tilt therefore describes neither volume. Every generated volume tilts like the second real volume and more weakly. A second LR training seed gives the same direction in all eight volumes, and so does judging xz and yz sections with separate critics, in two seeds; separate critics only weaken the tilt (dz/dx −0.05 to −0.23). A 2D critic judges one section at a time, drawn from both real volumes alike, so nothing asks one volume to keep one tilt throughout, and the generator settles on a single direction.
-
-## Discussion
-
-A 3D generator trained only through 2D critics can produce volumes whose sections lie within a few times the data's own sampling noise of real sections. Section statistics, however, do not pin down the third dimension. On the isotropic image, where no 3D data exist, the volumes meet the assumed mirror symmetry in particle tilt but not fully the assumed isotropy in tortuosity. On the anode, the real volumes show that the model reproduces the in-plane flakes and with them the anisotropic pore tortuosity, but merges the sparse silicon particles unless SR trains longer, and cannot represent a tilt that differs from one real volume to the other.
-
-Selection by section structure needs only 2D data. On the isotropic image it chose LR step 8500, which also scored lowest on the second crop set, 6% below the last step, and confirmed the last SR step, whose score had not stopped falling; on the anode it chose earlier steps than the last in both stages. Its statistics can disagree, as the different trends of cluster and two-point error show, and their equal weighting is a choice, not a derivation, whose scale depends on the number of real crops. Retraining with another seed moved the scores by 13% in LR and 36% in SR, so differences between settings smaller than this cannot be judged from one run.
-
-The two stages divide the errors. SR repairs what the LR grid cannot represent, the two-voxel steps that dominate the chord error, but it inherits the 3D arrangement and, on the isotropic image, the missing pore regions, so these have to be fixed in LR. It is not limited to boundaries, however: on the anode it partly restores the deep silicon that LR undershoots and, trained longer, separates silicon particles that LR merges. SR drifts from its input as its sections improve, so the consistency loss bounds rather than prevents changes to the coarse structure.
-
-Posterior sampling avoids training a separate anchor model, at the price that the whole volume changes: DPS gives up a fixed baseline far from the anchor in exchange for continuity near it; pasting the plane into a fixed sample was not compared. That controlled recovery levels off slightly below single-plane accuracy suggests that DPS accuracy, not missing information, limits agreement; stronger guidance, or guidance during SR, may raise it.
-
-Conditioning on depth lets one model generate a graded structure, and the profile condition sets its composition. A property that varies between specimens rather than with depth, such as the anode's net flake tilt, is not reached this way: the model would need a per-specimen condition or a critic that compares whole volumes.
-
-The study has clear limits. The isotropic image has no measured 3D volume, so 3D reconstruction accuracy and true tortuosity cannot be measured there; its internal anchors come from the model itself, the external anchor is a crop of the training image, and its volumes are small relative to the particle size, so tortuosity, which depends on the grid, and percolation compare generated volumes on one grid rather than estimate material properties. The anode is simulated, and its real volumes also supply its training sections, so the 3D comparison tests 2D-to-3D generation, not generalization to an unseen specimen; with two real volumes, the real values and the section scale rest on two samples. The reported results come from one training run per stage and sample with no ablations, so they describe the integrated system, not the contribution of each part; the second isotropic runs and the anode experiments add single runs. The causes of the higher tortuosity along y and of the LR silicon deficit at depth are untested. Only the selected and four archived LR steps and two SR steps of the isotropic runs kept their weights, so the second crop set checks selection among those alone, and not independently: both crop sets come from the one image, and 8 of the 16 evaluated LR volumes use the selection's seeds. Isotropic LR volumes are generated without a target phase fraction, a condition met in only 10% of training steps and one on which the phase-fraction loss never acts (Methods). Isotropic volumes are evaluated as single 64³ blocks refined by SR in one tile; tiled generation and refinement are evaluated only on the anode, and DPS across tiles and on the anode not at all.
-
-## Methods
-
-### Data
-
-In the isotropic image, phase 0 is pore and phase 1 is solid. The image's provenance and physical pixel size are unknown, so results are in voxels. Sections normal to each axis need not be registered; here one image serves all three.
-
-The anode volumes come from a packing simulation in the repository. Graphite flakes are oblate ellipsoids drawn, for each volume, from a library of 48 rotated shapes whose normals scatter around z; silicon spheres then fill free space while each depth slice is below its target fraction. Phase 0 is pore, 1 graphite and 2 silicon. Sections normal to each axis of both volumes are the training images, so xz and yz sections span the full depth.
-
-### Denoiser and pair critics
-
-The forward process is a variance-preserving diffusion on one-hot phases scaled to ±1, with ten transitions. A 3D U-Net receives the noisy state, the transition index, a fresh latent vector, and a target phase fraction taken from a real crop, and predicts phase logits; with their softmax $p$, the clean prediction $\hat x_0=2p-1$ defines one Gaussian posterior step, as in denoising diffusion GANs [15]. Training drops the target fraction in 10% of steps for classifier-free guidance. The isotropic volumes reported here are generated without a target, so guidance does not change them; anode LR volumes are generated with their depth profile as target (Depth conditioning) and the repository's default guidance.
-
-Each training step generates one volume up to a random transition $t$ and cuts sections normal to every axis from the pair $(x_t,x_{t+1})$. A 2D critic scores the two sections together, $D(x_t,x_{t+1},t)$, at each scale of an area pyramid down to 16² pixels, three scales for LR; real pairs come from noising real crops. For an isotropic material one critic serves all planes, and every real and generated pair receives a random flip or 90° rotation other than the identity. The critic is trained with the relativistic pairing loss of R3GAN [16],
-
-$$
-\mathcal{L}_D=\mathbb{E}\big[\log(1+e^{D(\tilde x)-D(x)})\big],
-$$
-
-with each generated pair $\tilde x$ matched to a real pair $x$, plus zero-centered gradient penalties on real (R1) and generated (R2) pairs, taken with respect to the less noisy section $x_t$ only and applied every eighth critic update. R3GAN motivates this regularized relativistic loss as a remedy for mode dropping and non-convergence [16]. Over the first half of training, a cosine burn-in lowers the learning rates to a quarter and the penalty weights to a fraction of their values, raises Adam's $\beta_2$ from 0.9 to 0.99, and lengthens the EMA [16].
-
-### Statistical losses on the clean volume
-
-Critics judge sections one at a time. Four further terms act on the predicted phase probabilities of the volume. Real transitions and axis agreement act only at the last transition ($t=0$), each with weight 0.1 ramped in over the burn-in.
-
-- **Phase fraction** matches the volume's mean phase fractions to the target fraction, when one is given, by KL divergence.
-- **Real transitions** match the joint distribution of phases at in-plane gaps of up to 8 voxels, on 16 sections per plane, to that of real crops, a direct signal on correlation length.
-- **Axis agreement** penalizes differences between the phase-pair statistics along the axes normal to the planes one critic judges, three for an isotropic material, at gaps of 1–8 voxels, beyond a tolerance of 0.01. Unlike the critic, it compares directions inside one volume, so anisotropy is penalized even when every plane looks realistic.
-- **Mirror balance**, used for the isotropic image, targets shear. A structure such as $f(y,x-z)$ keeps xy and yz sections realistic and turns only xz sections into stripes, which axis-aligned statistics cannot see. For each coordinate plane and diagonal offset $(a,b)$, the loss compares the phase-pair table $P$ at $(+a,+b)$ with its mirror at $(+a,-b)$:
-
-$$
-\mathcal{L}_{\mathrm{mirror}}=\mathbb{E}_{\text{plane},(a,b)}\Big[\max\big(0,\;\tfrac12\lVert P_{+a,+b}-P_{+a,-b}\rVert_1-\epsilon\big)\Big],
-$$
-
-with $\epsilon=0.02$ and weight 10, at every transition.
-
-### Depth conditioning
-
-For the anode, one critic judges xy sections and a second judges xz and yz sections, axis agreement compares only y and x, and augmentations that would reverse z or exchange it with y or x are disabled. Both denoisers receive each voxel's depth, normalized over the source depth. The LR denoiser also receives a target phase-fraction profile along depth, with its mean as the target fraction: in training, the profile of the real side section that sets the volume's depth range, which a loss matches to the volume's mean fractions per depth; in generation, the profile of all training sections. Larger volumes are generated in overlapping tiles, each with the depth and profile of its own position.
-
-### Super-resolution
-
-The SR denoiser has the same form, with the LR phase fractions, resized to the output grid, as an extra input. It refines volumes from the frozen LR generator, held in a bank of eight volumes of which one is replaced every 500 steps, and is judged by its own pair critic of the same design on real crops at source resolution (four pyramid scales), together with axis agreement. SR's axis agreement adds the LR input's own axis differences to the tolerance, so it does not ask SR to remove anisotropy that LR generated. Random coarse blocks of the input are sometimes replaced by random phases, and the network receives the corrupted fraction, so it is not forced to copy errors in its input. In place of the other statistical losses, a consistency loss with weight 10 penalizes the squared difference between the area-downsampled clean prediction and the LR input on uncorrupted voxels beyond a tolerance of 0.005.
-
-### Checkpoint selection
-
-Every 500 steps the EMA generator produces 8 volumes from fixed seeds, and 128 of their sections per plane are compared with 64 fixed real crops per plane by three statistics: two-point correlation, chord-length distribution, and cluster density and size per phase. Cluster statistics are included because merged pores and fragmented solid can match both two-point and chord statistics while changing 3D connectivity. Each error is divided by the same error between two halves of the real crops, so 1 means "as far from the data as the data is from itself" at this number of crops; the normalized errors are averaged over statistics and planes into one score, and the lowest-scoring step is exported. The half-split error shrinks as crops are added, so the 128-crop evaluation below gives larger scores than selection (4.50 against 3.31 for step 8500). SR is scored on refinements of fixed bank volumes at source resolution. With depth conditioning, scored volumes take the depth ranges of fixed real side crops.
-
-### Plane anchors
-
-The denoiser is trained without any anchor condition. At inference, an anchor with values $y$ on mask $M$ steers every reverse step but the last by DPS [17]:
-
-$$
-x_t\leftarrow x_t-\frac{s}{\mathrm{RMS}}\,\nabla_{x_{t+1}}\big\lVert M\odot(\hat x_0(x_{t+1})-y)\big\rVert^2,
-$$
-
-where RMS is the root-mean-square anchor error, so the step does not depend on how much anchor area a volume holds. The gradient flows through the whole denoiser and moves the entire noisy state, so neighboring sections are pulled toward a structure compatible with the anchor instead of meeting it at a seam. Nothing is clamped or pasted; the anchored plane itself is generated.
-
-### Evaluation
-
-**Structure.** Each evaluated checkpoint generates 16 unconditional 64³ volumes from seeds 0–15, which include the selection's seeds 0–7, and compares them with a second random set of 128 crops of the training image, drawn with another seed than the selection's; the same crops serve all three planes. The structure score is computed as in selection, with the half-split error of these 128 crops. Real values are averages over random crops, the distribution the model is trained on. *Interface density* is the fraction of neighboring voxel pairs with different phases, averaged over the axes of a section or volume. For the selected step we also report percolation (fraction of a phase in components spanning an axis), pore tortuosity along each axis [18], and the tilt balance of solid particles (fraction tilted one way minus the other).
-
-**Super-resolution.** The 16 LR volumes of the selected LR step are refined once each, in one tile, and compared with the same 128 crops at source resolution; the baselines upsample the same LR phase fractions. *LR agreement* is the fraction of LR voxels whose majority phase after area downsampling of the HR volume is the LR phase. Tortuosity and percolation are computed as for LR.
-
-**Anode.** Eight LR volumes of 128³ voxels, seeds 0–7, assembled from overlapping 64³ tiles to cover the full width and depth of the real volumes, are generated, and the first four are refined by SR to 256³ in tiles. LR volumes are compared with the real volumes area-downsampled to the LR grid, with exact ties broken at random, and SR volumes with the real volumes at source resolution. Section statistics compare 128 evenly spaced sections per plane of each set, so every depth is represented, and are scaled by the same errors between the sections of the two real volumes. Tortuosity, percolation, mean chord length (the mean run length of a phase along an axis) and tilt balance are computed on whole volumes.
-
-**Anchors.** Each anchored sample is compared with a same-noise baseline, the same seed without guidance. Guidance moves the whole noisy state, so anchored and baseline volumes differ in 36–47% of voxels at every distance from the anchor, about as much as unrelated volumes (about 46%); the baseline is a reference sample of the model, not a paired counterfactual. *Internal anchors* take the center plane of an unconditional reference volume along each axis (24 cases); since the reference is known in 3D, agreement can be measured at every distance from the plane. *External anchors* use the real crop of Figure 1 at the center or the first section of the 64³ output (8 cases each). *Controlled recovery* anchors a growing, nested set of planes from a reference volume (4 cases). *Pool4* is the agreement of 4 × 4-cell phase fractions, which tolerates small boundary shifts. *First change* is the label-change rate next to the anchor divided by the ordinary rate between adjacent sections; above 1 indicates a seam. *Flicker* is the 95th percentile of the change in adjacent-section change rate, relative to the baseline.
-
-## Code availability
-
-Code, settings, the training image, the anode simulation, and the evaluation scripts are available at https://github.com/phykn/diffusion-gan3d. The reported runs used the `default` and `simul_anode` samples of v2 (commit cb99772); the second runs differ only in `train.seed`. `paper/scripts/evaluate_lr.py --run <LR run>`, `evaluate_sr.py --run <SR run>` and `evaluate_anode.py --run <anode SR run>` write the reported numbers to `lr-results.json`, `sr-results.json` and `anode-results.json` in one `--out` folder (copied to `paper/assets/`), and `make_figures.py` draws the figures from them. The anode follow-ups resumed the SR run with `train.py --resume <checkpoint> --run-dir <name> --steps 10000` and set `tune.lr.model.critic.plane_groups: [[xy], [xz], [yz]]`; their numbers are not in `paper/assets/`. The scripts at the current commit read only v3 runs, and current code also applies mirror balance in SR, so the JSON in `paper/assets/` comes from the pinned commit. The v1 results are under the `v1` tag.
+Code, configurations, the micrograph, the simulator and the evaluation scripts are at https://github.com/phykn/diffusion-gan3d. The numbers behind every table are in [`paper/assets/`](assets/), and a test compares this text with them. The [script guide](../scripts/README.md#paper-evaluation) lists the commands that train the models, simulate the held-out volumes and reproduce the evaluation.
 
 ## References
 
-[1] R. Bostanabad, “Reconstruction of 3D microstructures from 2D images via transfer learning,” *Computer-Aided Design*, vol. 128, art. 102906, 2020.
+[1] M. Ebner, D.-W. Chung, R. E. García, and V. Wood, “Tortuosity anisotropy in lithium-ion battery electrodes,” *Advanced Energy Materials*, vol. 4, no. 5, art. 1301278, 2014. [doi:10.1002/aenm.201301278](https://doi.org/10.1002/aenm.201301278)
 
-[2] J. Feng, Q. Teng, B. Li, X. He, H. Chen, and Y. Li, “An end-to-end three-dimensional reconstruction framework of porous media from a single two-dimensional image based on deep learning,” *Computer Methods in Applied Mechanics and Engineering*, vol. 368, art. 113043, 2020.
+[2] J. Landesfeind, J. Hattendorff, A. Ehrl, W. A. Wall, and H. A. Gasteiger, “Tortuosity determination of battery electrodes and separators by impedance spectroscopy,” *Journal of The Electrochemical Society*, vol. 163, no. 7, pp. A1373–A1387, 2016. [doi:10.1149/2.1141607jes](https://doi.org/10.1149/2.1141607jes)
 
-[3] S. Kench and S. J. Cooper, “Generating three-dimensional structures from a two-dimensional slice with generative adversarial network-based dimensionality expansion,” *Nature Machine Intelligence*, vol. 3, pp. 299–305, 2021.
+[3] C. L. Y. Yeong and S. Torquato, “Reconstructing random media. II. Three-dimensional media from two-dimensional cuts,” *Physical Review E*, vol. 58, pp. 224–233, 1998. [doi:10.1103/PhysRevE.58.224](https://doi.org/10.1103/PhysRevE.58.224)
 
-[4] J. Phan et al., “Generating 3D images of material microstructures from a single 2D image: a denoising diffusion approach,” *Scientific Reports*, vol. 14, art. 6498, 2024.
+[4] Y. Jiao, F. H. Stillinger, and S. Torquato, “A superior descriptor of random textures and its predictive capacity,” *Proceedings of the National Academy of Sciences*, vol. 106, no. 42, pp. 17634–17639, 2009. [doi:10.1073/pnas.0905919106](https://doi.org/10.1073/pnas.0905919106)
 
-[5] K.-H. Lee and G. J. Yun, “Multi-plane denoising diffusion-based dimensionality expansion for 2D-to-3D reconstruction of microstructures with harmonized sampling,” *npj Computational Materials*, vol. 10, art. 99, 2024.
+[5] C. J. Gommes, Y. Jiao, and S. Torquato, “Microstructural degeneracy associated with a two-point correlation function and its information content,” *Physical Review E*, vol. 85, art. 051140, 2012. [doi:10.1103/PhysRevE.85.051140](https://doi.org/10.1103/PhysRevE.85.051140)
 
-[6] C. Düreth, P. Seibert, D. Rücker, S. Handford, M. Kästner, and M. Gude, “Conditional diffusion-based microstructure reconstruction,” *Materials Today Communications*, vol. 35, art. 105608, 2023.
+[6] R. Bostanabad, “Reconstruction of 3D microstructures from 2D images via transfer learning,” *Computer-Aided Design*, vol. 128, art. 102906, 2020. [doi:10.1016/j.cad.2020.102906](https://doi.org/10.1016/j.cad.2020.102906)
 
-[7] A. Sadeghkhani, B. Bennett, and A. Rabbani, “Property-constrained 3D porous media reconstruction from 2D images via conditional generative adversarial networks,” in *87th EAGE Annual Conference & Exhibition*, vol. 2026, pp. 1–5, 2026.
+[7] J. Feng, Q. Teng, B. Li, X. He, H. Chen, and Y. Li, “An end-to-end three-dimensional reconstruction framework of porous media from a single two-dimensional image based on deep learning,” *Computer Methods in Applied Mechanics and Engineering*, vol. 368, art. 113043, 2020. [doi:10.1016/j.cma.2020.113043](https://doi.org/10.1016/j.cma.2020.113043)
 
-[8] Z. Ma et al., “A sliced-Wasserstein and neural network framework for statistically controllable 3D microstructure reconstruction,” *Computer-Aided Design*, vol. 198, art. 104100, 2026.
+[8] S. Kench and S. J. Cooper, “Generating three-dimensional structures from a two-dimensional slice with generative adversarial network-based dimensionality expansion,” *Nature Machine Intelligence*, vol. 3, no. 4, pp. 299–305, 2021. [doi:10.1038/s42256-021-00322-1](https://doi.org/10.1038/s42256-021-00322-1)
 
-[9] S. Fan, Y. Li, X. Wang, and D. Du, “Dual-domain latent diffusion framework with multi-modal conditioning for controllable porous media reconstruction,” *Computational Materials Science*, vol. 272, art. 114876, 2026.
+[9] C. Düreth, P. Seibert, D. Rücker, S. Handford, M. Kästner, and M. Gude, “Conditional diffusion-based microstructure reconstruction,” *Materials Today Communications*, vol. 35, art. 105608, 2023. [doi:10.1016/j.mtcomm.2023.105608](https://doi.org/10.1016/j.mtcomm.2023.105608)
 
-[10] Y. Shi et al., “GeoTopoDiff: Learning geometry–topology graph priors through boundary-constrained mixed diffusion for sparse-slice 3D porous reconstruction,” *arXiv preprint* arXiv:2605.03764, 2026.
+[10] J. Phan, M. Sarmad, L. Ruspini, G. Kiss, and F. Lindseth, “Generating 3D images of material microstructures from a single 2D image: a denoising diffusion approach,” *Scientific Reports*, vol. 14, art. 6498, 2024. [doi:10.1038/s41598-024-56910-9](https://doi.org/10.1038/s41598-024-56910-9)
 
-[11] Y. Meng, J. Jiang, B. Zhao, S. Ye, D. Wang, and J. Wu, “Inferring internal structures of porous media from orthogonal external surfaces: A novel 2D-to-3D reconstruction method based on a deep conditional diffusion model,” *Journal of Geophysical Research: Machine Learning and Computation*, vol. 3, art. e2025JH001101, 2026.
+[11] K.-H. Lee and G. J. Yun, “Multi-plane denoising diffusion-based dimensionality expansion for 2D-to-3D reconstruction of microstructures with harmonized sampling,” *npj Computational Materials*, vol. 10, art. 99, 2024. [doi:10.1038/s41524-024-01280-z](https://doi.org/10.1038/s41524-024-01280-z)
 
-[12] G. Zhang et al., “Towards coherent image inpainting using denoising diffusion implicit models,” in *Proceedings of the 40th International Conference on Machine Learning*, pp. 41164–41193, 2023.
+[12] Z. Xiao, K. Kreis, and A. Vahdat, “Tackling the generative learning trilemma with denoising diffusion GANs,” in *International Conference on Learning Representations*, 2022.
 
-[13] A. Lugmayr et al., “RePaint: Inpainting using denoising diffusion probabilistic models,” in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition*, pp. 11461–11471, 2022.
+[13] J. Ho, A. Jain, and P. Abbeel, “Denoising diffusion probabilistic models,” in *Advances in Neural Information Processing Systems*, vol. 33, pp. 6840–6851, 2020.
 
-[14] J. Ho, A. Jain, and P. Abbeel, “Denoising diffusion probabilistic models,” in *Advances in Neural Information Processing Systems*, vol. 33, pp. 6840–6851, 2020.
+[14] Y. Huang, A. Gokaslan, V. Kuleshov, and J. Tompkin, “The GAN is dead; long live the GAN! A modern GAN baseline,” in *Advances in Neural Information Processing Systems*, vol. 37, pp. 44177–44215, 2024. [doi:10.52202/079017-1402](https://doi.org/10.52202/079017-1402)
 
-[15] Z. Xiao, K. Kreis, and A. Vahdat, “Tackling the generative learning trilemma with denoising diffusion GANs,” in *International Conference on Learning Representations*, 2022.
+[15] A. Jolicoeur-Martineau, “The relativistic discriminator: a key element missing from standard GAN,” in *International Conference on Learning Representations*, 2019.
 
-[16] Y. Huang, A. Gokaslan, V. Kuleshov, and J. Tompkin, “The GAN is dead; long live the GAN! A modern GAN baseline,” in *Advances in Neural Information Processing Systems*, vol. 37, 2024.
+[16] T. Miyato and M. Koyama, “cGANs with projection discriminator,” in *International Conference on Learning Representations*, 2018.
 
-[17] H. Chung, J. Kim, M. T. McCann, M. L. Klasky, and J. C. Ye, “Diffusion posterior sampling for general noisy inverse problems,” in *International Conference on Learning Representations*, 2023.
+[17] J. Ho, C. Saharia, W. Chan, D. J. Fleet, M. Norouzi, and T. Salimans, “Cascaded diffusion models for high fidelity image generation,” *Journal of Machine Learning Research*, vol. 23, no. 47, pp. 1–33, 2022.
 
-[18] S. J. Cooper, A. Bertei, P. R. Shearing, J. A. Kilner, and N. P. Brandon, “TauFactor: An open-source application for calculating tortuosity factors from tomographic data,” *SoftwareX*, vol. 5, pp. 203–210, 2016.
+[18] O. Bar-Tal, L. Yariv, Y. Lipman, and T. Dekel, “MultiDiffusion: Fusing diffusion paths for controlled image generation,” in *Proceedings of the 40th International Conference on Machine Learning*, PMLR 202, pp. 1737–1752, 2023.
+
+[19] H. Chung, J. Kim, M. T. McCann, M. L. Klasky, and J. C. Ye, “Diffusion posterior sampling for general noisy inverse problems,” in *International Conference on Learning Representations*, 2023.
+
+[20] A. Lugmayr, M. Danelljan, A. Romero, F. Yu, R. Timofte, and L. Van Gool, “RePaint: Inpainting using denoising diffusion probabilistic models,” in *Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition*, pp. 11461–11471, 2022.
+
+[21] S. J. Cooper, A. Bertei, P. R. Shearing, J. A. Kilner, and N. P. Brandon, “TauFactor: An open-source application for calculating tortuosity factors from tomographic data,” *SoftwareX*, vol. 5, pp. 203–210, 2016. [doi:10.1016/j.softx.2016.09.002](https://doi.org/10.1016/j.softx.2016.09.002)
+
+[22] S. Kench, I. Squires, and S. J. Cooper, “TauFactor 2: A GPU accelerated python tool for microstructural analysis,” *Journal of Open Source Software*, vol. 8, no. 88, art. 5358, 2023. [doi:10.21105/joss.05358](https://doi.org/10.21105/joss.05358)

@@ -238,14 +238,27 @@ python scripts/check/04_hr.py --run anode
 ## Paper evaluation
 
 [paper/scripts/](../paper/scripts/) scores finished runs for the
-[paper](../paper/README.md): `evaluate_lr.py`, `evaluate_sr.py`, and `evaluate_anode.py`
-take `--run` and write their result JSON and generated volumes to `--out` (default
-`checks/rebuild/<run name>/`). The cache uses the resolved run path so runs with the same
-name keep separate volumes. `--reuse` recomputes the metrics from that cache.
-`evaluate_anode.py` takes the SR run.
+[paper](../paper/README.md). `evaluate_lr.py` and `evaluate_sr.py` score the runs of the
+micrograph (sample `real`), `evaluate_simulated.py` the SR run of a simulated sample
+against its real 3D volumes, and `evaluate_heldout.py` that result against simulated
+volumes that supplied no training section:
+
+```bash
+OUT=checks/rebuild/paper
+python paper/scripts/evaluate_lr.py --run run/real-lr --out $OUT
+python paper/scripts/evaluate_sr.py --run run/real-sr --out $OUT
+python paper/scripts/evaluate_simulated.py --run run/anode-sr --out $OUT
+python scripts/simul/run.py --config heldout-anode.yaml
+python paper/scripts/evaluate_heldout.py --results $OUT/anode-results.json --volumes data/heldout/anode/volumes
+python paper/scripts/make_figures.py --results $OUT --out $OUT/figures
+```
+
+`heldout-anode.yaml` is a copy of [anode.yaml](simul/anode.yaml) with `seed: 1`,
+`count: 4` and `data_dir: data/heldout/anode`; repeat the simulated steps for `particles`.
+Each script writes its result JSON to `--out` (default `checks/rebuild/<run name>/`) and
+its generated volumes to `cache/` there; `--reuse` recomputes the metrics from them. The
+cache uses the resolved run path, so runs with the same name keep separate volumes.
 `--smoke` evaluates a few volumes for tests, and a smoke cache is never reused by a full
-evaluation. `make_figures.py --results DIR --out DIR` draws the figures from one folder
-holding all three results. `paper/assets/` holds the results the paper cites, made at the
-commit the paper pins; the scripts here read only current runs.
+evaluation. `paper/assets/` holds the results and figures the paper cites.
 
 [Back to README](../README.md)

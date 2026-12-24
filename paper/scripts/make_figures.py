@@ -7,7 +7,9 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from matplotlib.colors import to_rgba_array
+from matplotlib.patches import FancyArrowPatch
 from PIL import Image, ImageDraw
+from scipy import stats
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -22,6 +24,7 @@ from paper.scripts.common import (
 from paper.scripts.drawing import (
     ANODE_COLORS,
     INK,
+    MUTED,
     PHASE_COLORS,
     SERIES,
     STYLE,
@@ -31,9 +34,9 @@ from paper.scripts.drawing import (
     save,
     show,
 )
-from paper.scripts.evaluate_anode import real_volume_paths, to_lr_grid
+from paper.scripts.evaluate_simulated import real_volume_paths
 from paper.scripts.evaluate_sr import upsample_linear, upsample_nearest
-from src.axes import PLANES
+from src.axes import AXES, AXIS_NAMES, PLANES
 from src.config.io import resolve_path
 from src.storage import load_volume
 
@@ -43,6 +46,14 @@ ROI_COLOR = "#F97316"
 ROI_POSITIONS = ((18, 16), (536, 24))
 # Moving-average window of the critic logits, in logged steps.
 LOGIT_WINDOW = 200
+# Degrees of freedom of the 95% intervals: the fewest that four volumes on each
+# side allow, so the intervals are conservative.
+HELDOUT_FREEDOM = 3
+ANODE_PHASES = ("Pore", "Graphite", "Silicon")
+PHASE_NAMES = {
+    "anode": ANODE_PHASES,
+    "particles": ("Pore", "Small spheres", "Long ellipsoids"),
+}
 
 
 def main(argv=None):
@@ -54,7 +65,7 @@ def main(argv=None):
         "--results",
         type=Path,
         required=True,
-        help="Folder with lr-, sr- and anode-results.json and their cache/.",
+        help="Folder with the *-results.json files and their cache/.",
     )
     parser.add_argument(
         "--out", type=Path, required=True, help="Folder for the PNG figures."
@@ -64,7 +75,17 @@ def main(argv=None):
     plt.rcParams.update(STYLE)
     render_lr(args.results, args.out)
     render_sr(args.results, args.out)
-    render_anode(args.results, args.out)
+    names = [
+        name
+        for path in sorted(args.results.glob("*-results.json"))
+        if (name := path.name.removesuffix("-results.json")) not in ("lr", "sr")
+    ]
+    for name in names:
+        render_simulated(args.results, name, args.out)
+    render_overview(args.results, names[0], args.out / "overview.png")
+    heldout = [name for name in names if heldout_path(args.results, name).is_file()]
+    if heldout:
+        render_tortuosity(args.results, heldout, args.out / "tortuosity.png")
 
 
 def read_results(root, stage):
@@ -80,16 +101,8 @@ def read_results(root, stage):
 def render_lr(root, out):
     results, run, cache = read_results(root, "lr")
     config = load_config(run)
-    volumes = torch.load(cache / f"step{results['step']}.pt", weights_only=True)
     external = torch.load(cache / "anchor-external.pt", weights_only=True)
     render_training_image(config, external["crop"], out / "01-training-data.png")
-    render_volume(volumes[0], out / "02-generated-volume.png")
-    render_sections(
-        real_crops(config, config.data.lr_size),
-        {"Generated": volumes[0]},
-        5.8,
-        out / "03-generated-slices.png",
-    )
     noise = results["real"]["half_split_errors"]
     components = {
         label: [row[key] / max(noise[key], 1e-6) for row in results["evaluation"]]
@@ -104,7 +117,7 @@ def render_lr(root, out):
         (components, "(b) Components / real split error", None),
         read_metrics(run),
         config.train.burn_in_steps,
-        2000,
+        5000,
         out / "lr-training.png",
     )
     render_anchor(results["anchor"], external, out / "lr-anchor.png")
@@ -141,13 +154,13 @@ def show_anchor_example(panels, external):
     index, anchored = row["index"], row["anchored"]
     sections = [
         ("(a) Supplied section", external["plane"]),
-        ("(b) DPS, d = 0", anchored[index]),
-        ("(c) Same noise, no anchor", row["baseline"][index]),
+        ("(b) Imposed, d = 0", anchored[index]),
+        ("(c) No condition", row["baseline"][index]),
     ]
     for distance in (2, 8, 24):
         # Small volumes leave out the far sections.
         if index + distance < len(anchored):
-            sections.append((f"DPS, d = {distance}", anchored[index + distance]))
+            sections.append((f"Imposed, d = {distance}", anchored[index + distance]))
     for panel, (title, section) in zip(panels, sections):
         show(panel, section, title)
     for panel in panels[len(sections) :]:
@@ -158,7 +171,7 @@ def plot_agreement(panel, rows):
     """Agreement with the reference volume by distance from an internal anchor."""
     distances = [d for d in DISTANCES if all(str(d) in r["reference"] for r in rows)]
     for color, (key, label) in zip(
-        SERIES, (("anchored", "DPS"), ("baseline", "Same-noise baseline"))
+        SERIES, (("anchored", "One plane imposed"), ("baseline", "No condition"))
     ):
         values = np.asarray(
             [[row["reference"][str(d)][key] for d in distances] for row in rows]
@@ -170,9 +183,9 @@ def plot_agreement(panel, rows):
         fill_band(panel, distances, 100 * (mean - std), 100 * (mean + std), color)
     label_panel(
         panel,
-        "(d) Internal anchors: agreement vs distance",
-        "Distance from anchored plane (voxels)",
-        "Agreement with reference (%)",
+        "(d) Agreement by distance",
+        "Distance from the imposed plane (voxels)",
+        "Agreement with known volume (%)",
         legend=True,
     )
 
@@ -181,7 +194,7 @@ def plot_coverage(panel, rows, size):
     """Agreement with the reference volume by the number of its planes given."""
     counts = sorted({row["count"] for row in rows})
     for color, (key, label) in zip(
-        SERIES, (("whole", "All planes"), ("free_planes", "Unanchored planes only"))
+        SERIES, (("whole", "All planes"), ("free_planes", "Planes not imposed"))
     ):
         groups = [
             [row[key] for row in rows if row["count"] == count and row[key] is not None]
@@ -194,9 +207,9 @@ def plot_coverage(panel, rows, size):
     panel.set_xticks(range(len(counts)), [str(count) for count in counts])
     label_panel(
         panel,
-        "(e) Controlled recovery",
-        f"Nested axis-0 anchor planes (of {size})",
-        "Agreement with reference (%)",
+        "(e) Agreement by number of planes",
+        f"Imposed xy planes (of {size})",
+        "Agreement with known volume (%)",
         legend=True,
     )
 
@@ -218,7 +231,7 @@ def render_sr(root, out):
         ),
         read_metrics(run),
         config.train.burn_in_steps,
-        1000,
+        2500,
         out / "sr-training.png",
     )
     scale = config.data.scale
@@ -271,8 +284,7 @@ def render_training(evaluation, middle, metrics, burn_in, tick, path):
             panel.plot(steps, values, color=color, lw=2, label=label)
         label_panel(panel, title, "Step", ylabel, legend=len(series) > 1)
     plot_logits(panels[2], metrics)
-    label_panel(panels[2], "(c) Mean critic logit", "Step")
-    panels[2].set_xlim(0, steps[-1] * 1.22)
+    label_panel(panels[2], "(c) Mean critic logit", "Step", legend=True)
     panels[2].set_xticks(range(0, steps[-1] + 1, tick))
     for panel in panels:
         panel.axvspan(0, burn_in, color="#e5e7eb", alpha=0.6, lw=0)
@@ -293,44 +305,37 @@ def plot_logits(panel, metrics):
         steps, values = np.asarray(points).T
         window = min(LOGIT_WINDOW, len(values))
         smooth = np.convolve(values, np.ones(window) / window, mode="valid")
-        panel.plot(steps[len(steps) - len(smooth) :], smooth, color=color, lw=2)
-        panel.annotate(
-            label,
-            (steps[-1], smooth[-1]),
-            xytext=(4, 0),
-            textcoords="offset points",
-            color=INK,
-            va="center",
-            fontsize=9,
+        panel.plot(
+            steps[len(steps) - len(smooth) :], smooth, color=color, lw=2, label=label
         )
 
 
-# Anode -------------------------------------------------------------------
+# Simulated samples ---------------------------------------------------------
 
 
-def render_anode(root, out):
-    results, _, cache = read_results(root, "anode")
+def render_simulated(root, name, out):
+    results, _, cache = read_results(root, name)
     data = load_config(resolve_path(results["lr_run"])).data
     probs = torch.load(cache / "lr.pt", weights_only=True)
     high = torch.load(cache / "hr.pt", weights_only=True)[0]
     real = load_volume(real_volume_paths(data)[0]).to(torch.uint8)
-    render_anode_profile(results, out / "anode-profile.png")
-    render_anode_sections(
+    render_profile(
+        results, PHASE_NAMES.get(name, ANODE_PHASES), out / f"{name}-profile.png"
+    )
+    render_simulated_sections(
         {
             "Real": (real, 1),
-            "Real, LR grid": (
-                to_lr_grid(real, data.scale, data.num_phases),
-                data.scale,
-            ),
             "LR": (probs[0].argmax(0), data.scale),
             "SR": (high, 1),
         },
-        out / "anode-sections.png",
+        out / f"{name}-sections.png",
     )
-    render_anode_volumes({"Real": real, "Generated": high}, out / "anode-volume.png")
+    render_simulated_volumes(
+        {"Real": real, "Generated": high}, out / f"{name}-volume.png"
+    )
 
 
-def render_anode_profile(results, path):
+def render_profile(results, phases, path):
     lr, sr = results["lr"]["profile"], results["sr"]["profile"]
     scale = results["source_pixels_per_lr_voxel"]
     series = (
@@ -339,7 +344,7 @@ def render_anode_profile(results, path):
         ("SR", sr["generated"], sr["generated_std"], 1, SERIES[1]),
     )
     figure, panels = plt.subplots(1, 3, figsize=(12, 3.4), sharex=True)
-    names = ("(a) Pore", "(b) Graphite", "(c) Silicon")
+    names = [f"({letter}) {phase}" for letter, phase in zip("abc", phases)]
     for phase, (panel, name) in enumerate(zip(panels, names, strict=True)):
         for label, means, stds, spacing, color in series:
             mean = np.asarray(means[phase])
@@ -355,10 +360,10 @@ def render_anode_profile(results, path):
     save(figure, path)
 
 
-def render_anode_sections(volumes, path):
+def render_simulated_sections(volumes, path):
     """xy sections near both faces and the two side planes; volumes maps a name
     to the volume and its source pixels per voxel."""
-    figure, panels = plt.subplots(len(volumes), 4, figsize=(11.2, 11.6))
+    figure, panels = plt.subplots(len(volumes), 4, figsize=(11.2, 8.8))
     for row, (name, (volume, spacing)) in zip(panels, volumes.items(), strict=True):
         depth, center = volume.shape[0], volume.shape[1] // 2
         sections = {
@@ -371,7 +376,7 @@ def render_anode_sections(volumes, path):
     save(figure, path)
 
 
-def render_anode_volumes(volumes, path):
+def render_simulated_volumes(volumes, path):
     """Two volumes side by side with depth z drawn upward."""
     figure = plt.figure(figsize=(12, 6), facecolor="#f8fafc")
     for column, (title, volume) in enumerate(volumes.items()):
@@ -382,6 +387,129 @@ def render_anode_volumes(volumes, path):
         figure.text(0.25 + 0.5 * column, 0.97, title, ha="center", color=INK)
     figure.subplots_adjust(left=0, right=1, bottom=0, top=0.95, wspace=0)
     save(figure, path, pad=0.03)
+
+
+def render_overview(root, name, path):
+    """What is given (sections) and what each stage makes of it."""
+    results, _, cache = read_results(root, name)
+    data = load_config(resolve_path(results["lr_run"])).data
+    low = torch.load(cache / "lr.pt", weights_only=True)[0].argmax(0).numpy()
+    high = torch.load(cache / "hr.pt", weights_only=True)[0].numpy()
+    real = load_volume(real_volume_paths(data)[0]).numpy()
+    figure = plt.figure(figsize=(12, 4.3))
+    center = real.shape[0] // 2
+    for row, (axis, plane) in enumerate(zip(AXES, PLANES, strict=True)):
+        panel = figure.add_axes((0.02, 0.62 - 0.3 * row, 0.17, 0.25))
+        show(panel, real.take(center, axis), None, ANODE_COLORS)
+        panel.text(-0.08, 0.5, plane, transform=panel.transAxes, ha="right", color=INK)
+    for left, volume in ((0.27, low), (0.66, high)):
+        panel = figure.add_axes((left, 0.0, 0.34, 0.92), projection="3d")
+        panel.patch.set_alpha(0)
+        draw_volume(panel, volume.transpose(2, 1, 0), ANODE_COLORS)
+    for x, title in (
+        (0.105, "2D label sections"),
+        (0.44, f"LR volume, {len(low)}³"),
+        (0.83, f"SR volume, {len(high)}³"),
+    ):
+        figure.text(x, 0.94, title, ha="center", fontsize=12, color=INK)
+    for start, end, label in (
+        (0.205, 0.285, "stage 1"),
+        (0.6, 0.68, "stage 2"),
+    ):
+        figure.add_artist(
+            FancyArrowPatch(
+                (start, 0.45),
+                (end, 0.45),
+                transform=figure.transFigure,
+                arrowstyle="-|>",
+                mutation_scale=16,
+                color=MUTED,
+            )
+        )
+        figure.text((start + end) / 2, 0.48, label, ha="center", color=MUTED)
+    save(figure, path)
+
+
+def heldout_path(root, name):
+    return root / f"{name}-heldout.json"
+
+
+def render_tortuosity(root, names, path):
+    """Pore tortuosity along each axis of the generated and real volumes, and
+    the generated error against the volumes held out of training."""
+    figure, panels = plt.subplots(
+        1, len(names) + 1, figsize=(4 * len(names) + 4, 3.7), squeeze=False
+    )
+    *value_panels, error_panel = panels[0]
+    ticks = np.arange(len(AXIS_NAMES))
+    reach = stats.t.ppf(0.975, HELDOUT_FREEDOM)
+    for number, (panel, name) in enumerate(zip(value_panels, names, strict=True)):
+        results = read_results(root, name)[0]
+        heldout = json.loads(heldout_path(root, name).read_text(encoding="utf-8"))
+        truth = heldout["heldout"]
+        taus = results["sr"]["tortuosity_phase0"]
+        groups = (
+            ("Held-out", [truth[f"tortuosity_{axis}"] for axis in AXIS_NAMES], INK),
+            (
+                "Training",
+                [taus[axis]["real_values"] for axis in AXIS_NAMES],
+                "#9ca3af",
+            ),
+        )
+        for shift, (label, values, color) in zip((-0.22, 0), groups):
+            for tick, points in zip(ticks, values, strict=True):
+                panel.plot(
+                    np.full(len(points), tick + shift),
+                    points,
+                    "o",
+                    ms=5,
+                    mfc="none",
+                    color=color,
+                    label=label if tick == 0 else None,
+                )
+        generated = [taus[axis]["generated"] for axis in AXIS_NAMES]
+        panel.errorbar(
+            ticks + 0.22,
+            [value["mean"] for value in generated],
+            [value["std"] for value in generated],
+            fmt="o",
+            ms=6,
+            capsize=3,
+            color=SERIES[0],
+            label="Generated",
+        )
+        bruggeman = np.mean(truth["fraction_0"]) ** -0.5
+        panel.axhline(bruggeman, color=MUTED, lw=1, ls="--", label="Bruggeman")
+        panel.set_xticks(ticks, AXIS_NAMES)
+        letter = "abcdefgh"[number]
+        ylabel = "Pore tortuosity factor" if number == 0 else None
+        label_panel(panel, f"({letter}) {name}", "Axis", ylabel, legend=number == 0)
+
+        offset = (number - (len(names) - 1) / 2) * 0.24
+        errors = [heldout["tortuosity_error"][axis]["sr"] for axis in AXIS_NAMES]
+        error_panel.errorbar(
+            ticks + offset,
+            [error["error_percent"] for error in errors],
+            [reach * error["error_sem"] for error in errors],
+            fmt="o",
+            ms=6,
+            capsize=3,
+            color=SERIES[number],
+            label=name,
+        )
+    error_panel.axhspan(-5, 5, color="#e5e7eb", alpha=0.6, lw=0)
+    error_panel.axhline(0, color=MUTED, lw=1)
+    error_panel.set_ylim(-8, 8)
+    error_panel.set_xticks(ticks, AXIS_NAMES)
+    label_panel(
+        error_panel,
+        f"({'abcdefgh'[len(names)]}) Error against held-out",
+        "Axis",
+        "Error (%)",
+        legend=True,
+    )
+    figure.tight_layout(w_pad=1.5)
+    save(figure, path)
 
 
 if __name__ == "__main__":
